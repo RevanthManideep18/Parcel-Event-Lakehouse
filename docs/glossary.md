@@ -94,3 +94,15 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Snapshot lineage (M8):** the parent → child chain of snapshots. Incremental reading needs the last-applied snapshot to be an ancestor of the current one.
 - **System of record (M8):** the authoritative source (here `op.db`). The lakehouse is checked against it.
 - **Understated vs overstated metric (M8):** missing true cases vs counting false ones. We choose to understate, visibly, rather than overstate.
+
+- **Event-time window (M9):** a bucket of events by *when they happened* (here one UTC day), not when they arrived.
+- **Tumbling window (M9):** fixed-size windows that don't overlap (each day is one). Others are sliding/hopping windows (overlapping) and session windows (split by gaps in activity).
+- **Watermark, event-time sense (M9):** "we believe nearly all events with time ≤ W have arrived". Here `max(event_time) − bounded delay`. Not the same thing as the M6 progress watermark.
+- **Bounded out-of-orderness (M9):** the normal disorder we expect (1 h here), built into the watermark.
+- **Allowed lateness (M9):** how long after a window ends we still accept quiet updates (12 h here).
+- **Provisional vs final result (M9):** a number that may still change vs one published as settled.
+- **Late data (M9):** an event for a window that is already past the watermark. "Too late" means after the allowance, when the window is final.
+- **Restatement (M9):** publishing a corrected version of a number that was already final, keeping the old version and recording why it changed.
+- **Recomputation (M9):** computing a window's number again from all the facts, rather than patching it by adding or subtracting. Recomputation makes the published numbers converge to the truth.
+- **Convergence (M9):** after all data has arrived, the latest published numbers equal a single computation over everything, however the data trickled in.
+- **Offsetting errors (M9):** two mistakes in opposite directions that make a total look right. A per-item diff catches them; a single total hides them.

@@ -144,3 +144,29 @@
 - Delivery metrics are understated by unresolved conflicts (demo: 243 → 239 delivered).
 - Possible resolution (not built): reconcile `CONFLICT` versions against the system of record (`op.db` outbox) or a human decision table.
 - The views recompute on read, which is fine at ≤10k events; larger data would materialise `current_status` incrementally.
+
+## ADR-014: Event-time daily windows with a watermark, a 12 h allowance, and versioned restatements (M9)
+**Decision:**
+- **Windows:** one window per UTC day of *event* time. A delivery counts on the day of its DELIVERED event (the current-status version). A correction removes it from that day (`effective_time`) and is counted there as `revoked`. It is never booked on the day the correction arrived.
+- **Watermark:** `W = max(event_time seen) − 1 h`, persisted and never moved backwards.
+- **Lifecycle:** a window is `PROVISIONAL` while `W < end + allowance` and `FINAL` after that. The allowance is **12 h**.
+- **Publishing:** `publish()` compares the current numbers with the latest published version and *appends* a version: an update while provisional, `FINAL` at close, and `RESTATED` (with the package diff) for any change after close.
+- **Storage:** the log lives in its own `published_*.duckdb`, append-only.
+
+**Why:**
+- *Event time* answers the business question ("deliveries on 3 Nov"). Arrival time would move numbers between days depending on scanner uploads and pipeline speed.
+- *Restate, don't drop:* discarding late data after close (stream processors often do this by default) makes the closed number permanently wrong. Measured on 11-03: kept 3 deliveries later corrected away, missed 2 late-reported ones.
+- *Restate, don't adjust the current day:* booking a correction on the day it arrived would make *both* days wrong.
+- *Versions, not edits:* people may have acted on a published number, so audit needs both what we said and what we now know.
+
+**Trade-off, measured on the same data (demo step 5):**
+
+| Allowance | Restatements | Days final | Publishes until final (avg) |
+|---|---|---|---|
+| 0 h | 5 | 3 | 1.7 |
+| 12 h | 3 | 2 | 2.5 |
+| 48 h | 0 | 1 | 5.0 |
+
+A larger allowance means fewer corrections but later final numbers. 12 h covers most late scans (2–30 h) while keeping a day final by the next afternoon. The right value is a business choice.
+
+**Not built:** materialised window state (the windows are recomputed from the projection on each publish, which is fine at ≤10k events); per-window watermarks for out-of-sync regions; notifying consumers of restatements.

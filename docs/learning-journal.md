@@ -129,3 +129,33 @@ Rule of thumb: **`entity_version` decides state** (what is true now); **`event_t
 
 (The last line of your pasted answer said the repository "covers raw CSV and Parquet landing" and doesn't implement these rules. That doesn't describe this project, where `projections.py` implements both, so I've left it out; it looks like it came from a different context.)
 
+## M9: Event-time windows + late corrections
+
+**Exercise:** open `data/m09/published_12h.duckdb` read-only and list the history of one day:
+`SELECT version, status, delivered, watermark, reason FROM window_versions WHERE window_start = DATE '2026-11-03' ORDER BY version`. Explain each version change in one line. Then rerun the demo with `ALLOWANCES = {"6h": 6, "24h": 24, "72h": 72}` and predict the restatement counts before you look.
+
+**Q1:** A correction made on 5 Nov says a 3 Nov delivery was a mis-scan. Our policy restates 3 Nov and leaves 5 Nov alone. Give one business situation where "book it as an adjustment on 5 Nov" would be the *better* policy, and what that policy gets wrong.
+
+**Q2:** With a 0 h allowance there were 5 restatements; with 48 h, none, but days took 5 publishes to become final. Who in a parcel company would want each setting? What single number would you put on a dashboard to show how much the provisional numbers can still move?
+
+**Exercise:** skipped.
+
+**Your answer, Q1:** booking on 5 Nov is better for finance when 3 Nov sits in a closed accounting period: reopening it would disturb a signed-off close or a settled invoice. Recording the adjustment when it was confirmed keeps the books closed and the correction traceable. The cost: 5 Nov looks like the day it happened, which distorts daily counts and SLA metrics, and 3 Nov stays wrong.
+
+**Mentor notes:** exactly right, and the strongest answer so far. The deeper idea is that *both* views are true, about different times:
+- **valid time (event time):** when it happened in the world. Operations and SLAs want this (our M9 view).
+- **transaction time (knowledge time):** when *we* learned or recorded it. Accounting wants this ("as reported on 5 Nov").
+Keeping both is called **bitemporal** modelling. Our publication log already has the pieces: every version stores its `watermark` and `publish_no`. So "3 Nov as known on 4 Nov" and "adjustments booked on 5 Nov" can both be *derived* from the same append-only history, with no second pipeline. Systems get into trouble when they keep only one of the two clocks.
+
+**Your answer, Q2:** 0 h → dispatch / control tower (freshest numbers, accepts restatements). 48 h → customer service and ops managers (steadier numbers). "Five publishes before final" → finance and billing (settled figures, at the cost of waiting). Dashboard: a *provisional revision rate* = total absolute change from first-published to final, divided by first-published volume, so that rises and falls can't cancel out.
+
+**Mentor notes:** the audience reasoning is good, with one mix-up: "wait 48 h" and "five publishes before final" are the *same* setting. The 48 h allowance is what made days take 5 publishes. The three settings map to: **0 h** → control tower, **12 h** → daily ops review the next afternoon, **48 h** → finance, billing and scorecards.
+
+On the metric, your instinct (absolute change, so changes can't cancel) is right, and I computed it from `data/m09`. **Measured from first publication it reads about 300% for every allowance:** days are first published while still *in progress* (4 deliveries at 02:00), so it measures a day filling up, not being revised. Two refinements make it meaningful:
+1. **Measure from when the day closed** (first FINAL version), not first publication.
+2. **Count package churn** (|added| + |removed|, from the stored package lists), not |Δcount|, because a count can still hide offsetting moves.
+
+Measured after FINAL: count change 4 / 2 / 0 vs **package churn 12 / 6 / 0** (0 h / 12 h / 48 h). The churn is about 3× the count change, which is your cancellation effect, made visible. So the dashboard number would be: *share of deliveries in final days that changed afterwards* (0 h: 12/186 ≈ 6.5%; 12 h: 6/83 ≈ 7.2%; 48 h: 0/5). (You thought the stored data lacked the volumes for this; it has them, because each published version keeps its package list.)
+
+Side note: DuckDB 2.0 dropped the `x -> …` lambda syntax in favour of `lambda x: …`. That's the third DuckDB 2.0 change in this project.
+

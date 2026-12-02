@@ -36,6 +36,11 @@ class GenConfig:
     p_failed_attempt: float = 0.10
     p_in_flight: float = 0.15
     p_correction: float = 0.04       # of delivered packages
+    # M9: a courier's scanner was offline; the DELIVERED scan is uploaded hours later.
+    # event_time stays the real delivery time; the app records it (and gives it its
+    # version) only when it arrives. Off by default so M2-M8 data is unchanged.
+    p_late_delivery_report: float = 0.0
+    late_report_hours: tuple[int, int] = (2, 30)
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,11 @@ class _Planned:
     event_id: str
     correction_of: int | None = None      # version number being corrected
     effective_time: datetime | None = None
+    record_time: datetime | None = None   # when the app records it; None = event_time
+
+    @property
+    def recorded(self) -> datetime:
+        return self.record_time or self.event_time
 
 
 def _iso(dt: datetime) -> str:
@@ -74,12 +84,21 @@ def _plan_journey(rng: random.Random, n: int, cfg: GenConfig) -> list[_Planned]:
         t += timedelta(minutes=rng.randint(20, 8 * 60))
         out.append(_Planned(t, pkg, status, loc, _uuid(rng)))
 
+    # Only draw from the RNG when the feature is on: keeps old seeds' output identical.
+    if (steps[-1][0] == "DELIVERED" and cfg.p_late_delivery_report
+            and rng.random() < cfg.p_late_delivery_report):
+        delay = timedelta(hours=rng.randint(*cfg.late_report_hours), minutes=rng.randint(0, 59))
+        last = out[-1]
+        out[-1] = _Planned(last.event_time, pkg, last.status, last.location, last.event_id,
+                           record_time=last.event_time + delay)
+
     if steps[-1][0] == "DELIVERED" and rng.random() < cfg.p_correction:
         delivered_version = len(steps)
+        when = t + timedelta(hours=rng.randint(6, 48))            # correction arrives late
+        when = max(when, out[-1].recorded + timedelta(hours=1))   # ... after the delivery record
         out.append(_Planned(
-            event_time=t + timedelta(hours=rng.randint(6, 48)),   # correction arrives late
-            package_id=pkg, status="EXCEPTION", location=None, event_id=_uuid(rng),
-            correction_of=delivered_version, effective_time=t,
+            event_time=when, package_id=pkg, status="EXCEPTION", location=None,
+            event_id=_uuid(rng), correction_of=delivered_version, effective_time=t,
         ))
     return out
 
@@ -93,8 +112,9 @@ def generate(conn, cfg: GenConfig = GenConfig()) -> dict:
     planned: list[_Planned] = []
     for n in range(1, cfg.n_packages + 1):
         planned += _plan_journey(rng, n, cfg)
-    # The app records events as they happen, so the outbox order follows event_time.
-    planned.sort(key=lambda p: (p.event_time, p.package_id))
+    # The app records events when it HEARS about them: outbox order = recording order,
+    # which equals event_time order except for late-reported scans (M9).
+    planned.sort(key=lambda p: (p.recorded, p.package_id))
     planned = planned[: cfg.max_events]  # bounded; cut journeys become "in flight"
 
     stats = {"events": 0, "corrections": 0, "skipped_corrections": 0}

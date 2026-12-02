@@ -95,6 +95,7 @@ class PipelineConfig:
     breaker_min_batch: int = 20       # ... but only judge batches at least this big
     max_sink_rejects_per_run: int = 20  # poison should be rare; more means a systemic fault
     crash_after_sink_commit_batch: int | None = None   # test hook: die between the 2 commits
+    max_outbox_seq: int | None = None   # bounded mode: treat rows after this seq as "not yet written"
 
     def __post_init__(self):
         if self.queue_maxsize < 1 or self.batch_size < 1 or self.page_size < 1:
@@ -242,12 +243,23 @@ class Pipeline:
         try:
             while not (self._stop.is_set() or self._abort.is_set()):
                 page = opdb.read_outbox_page(conn, m.last_outbox_seq, cfg.page_size)
+                if cfg.max_outbox_seq is not None:
+                    cut = [(sq, e) for sq, e in page if sq <= cfg.max_outbox_seq]
+                    if len(cut) < len(page) or not cut:
+                        page, beyond = cut, True
+                    else:
+                        beyond = False
+                else:
+                    beyond = False
                 for seq, ev in page:
                     m.last_outbox_seq = seq
                     m.outbox_rows_read += 1
                     seq_by_pos[pos] = seq
                     pos += 1
                     yield ev
+                if beyond:
+                    m.stop_reason = m.stop_reason or f"reached max_outbox_seq={cfg.max_outbox_seq}"
+                    return
                 if page:
                     continue
                 if not cfg.watch:

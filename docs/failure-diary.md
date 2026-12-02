@@ -115,3 +115,19 @@ Real and simulated failures: what happened, why, and what changed.
 
 ## 2026-12-02 — M8: 239 delivered in the lakehouse vs 243 in the source
 - **Investigated, not a bug:** the 4 missing are exactly the CONFLICT packages whose true status is DELIVERED (`PKG-000058`, `-066`, `-116`, `-355`). Nothing is counted as delivered that wasn't. This is the documented cost of ADR-013.
+
+## 2026-12-02 — M9: "drop late data" looked almost right, by accident
+- **Measured:** for 11-03, the drop-after-close policy reported 79; truth was 80; our restated value was 78 (the gap is the 2 truly-delivered CONFLICT packages, M8 policy).
+- **Decomposition:** the 79 *kept* 3 deliveries later corrected to EXCEPTION (`PKG-000009`, `-044`, `-154`) and *missed* 2 late-reported deliveries (`PKG-000092`, `-244`). Wrong by +3 and −2, which looks like −1.
+- **Lesson:** a total close to the truth proves nothing. That is why every published version stores its package list and every restatement records `added` and `removed`.
+
+## 2026-12-02 — M9: the data had no late data that mattered until the generator learned to delay scans
+- **Before M9:** the outbox was in event-time order, and the transport's late events were released at the end of each run, *before* publishing. So no window could ever be reopened, and window logic would have looked correct untested.
+- **Fix:** an opt-in `GenConfig.p_late_delivery_report` (scanner offline 2–30 h). Only DELIVERED scans are delayed, so versions stay contiguous, and corrections are recorded after the late delivery. It is off by default, so the M2 hash is unchanged (`7495e1bd58bbf582`).
+- **Plus** `PipelineConfig.max_outbox_seq`, to replay "time passing" in slices.
+
+## 2026-12-02 — M9: a revision metric that read 300% for every policy
+- Computing "revision = |final − first published| / first published" from `published_*.duckdb` gave ~298% for 0 h, 12 h and 48 h alike.
+- **Why:** a day's first publication happens while the day is still in progress, so the metric measured *normal growth* of an open day, not revisions.
+- **Fix:** measure from the first FINAL version, and count package churn instead of count change. Result 12 / 6 / 0 packages (vs Δcount 4 / 2 / 0). Lesson: check a metric's denominator against what it is supposed to mean.
+- Also: DuckDB 2.0 rejects `x -> expr` lambdas ("Deprecated lambda arrow"); use `lambda x: expr`.

@@ -79,7 +79,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 6 | **Idempotent ingestion + persisted progress** | at-least-once delivery, dedupe keys, checkpoints | ✅ |
 | 7 | **Crash between Iceberg commit and checkpoint** | durable batch identity, commit evidence, recovery protocol | ✅ |
 | 8 | **DuckDB current-status projection** | ordering by entity version, equal versions, conflicting payloads, determinism | ✅ |
-| 9 | Event-time windows + late corrections | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ⬜ |
+| 9 | **Event-time windows + late corrections** | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ✅ |
 | 10 | Schema evolution, time travel, replay | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ⬜ |
 | 11 | Observability + bounded resources | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ⬜ |
 | 12 | Hardening & delivery | crash-test matrix, benchmarks, runbook, demo script, the PostgreSQL/Debezium/Kafka version | ⬜ |
@@ -97,6 +97,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m06_demo   # M6: crash, resume from checkpoint, no duplicates
 .venv/bin/python -m parcel_lakehouse.m07_demo   # M7: crashes between Iceberg and SQLite, settled by evidence
 .venv/bin/python -m parcel_lakehouse.m08_demo   # M8: projections vs the system of record, determinism, incremental vs rebuild
+caffeinate -i .venv/bin/python -m parcel_lakehouse.m09_demo   # M9: daily windows published while data trickles in; restatements
 ```
 
 ## Guarantees and assumptions
@@ -157,6 +158,11 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 | Incremental projection (only newly added files) equals a full rebuild | M8 | `test_incremental_equals_rebuild_after_many_runs` |
 | A broken snapshot lineage or a non-append snapshot forces a rebuild instead of a wrong incremental | M8 | `test_broken_lineage_requires_rebuild`, `test_a_delete_snapshot_requires_rebuild` |
 
+| A delivery is counted in the UTC day it *happened* (event time), whenever it arrived | M9 | `test_window_is_the_event_day_not_the_arrival_day` |
+| A day stays PROVISIONAL until watermark ≥ day end + allowance, then becomes FINAL; the watermark never moves backwards | M9 | `test_provisional_until_watermark_passes_end_plus_allowance`, `test_watermark_never_moves_backwards` |
+| Late data within the allowance updates provisional numbers; after close it appends a RESTATED version with the packages added/removed. Published versions are never edited | M9 | `test_late_within_allowance_updates_the_provisional_number_quietly`, `test_late_after_close_is_a_restatement_and_history_is_kept`, `test_correction_after_close_restates_and_removes_the_delivery` |
+| However data trickles in, the latest published numbers equal one computation over all the data | M9 | `test_sliced_publishing_converges_to_the_full_recompute` |
+
 **Known, intended gap:** delivery counts are *understated* by unresolved conflicts, never overstated. In the demo, 239 delivered vs 243 in the source: exactly the 4 truly-delivered packages that are in `CONFLICT`.
 
 **Not guaranteed yet (known gaps):**
@@ -172,6 +178,7 @@ data/m04/lake/warehouse/parcel/raw_events/metadata/        *.metadata.json, snap
 data/m04/lake/warehouse/parcel/raw_events/data/event_day=YYYY-MM-DD/*.parquet
 data/m06/state.db                                          pipeline state (SQLite): quarantine, checkpoints, seen_events, batch ledger
 data/m08/projections.duckdb                                derived projections (rebuildable from the raw table)
+data/m09/published_12h.duckdb                              publication log (NOT rebuildable: what was told to whom, when)
 ```
 
 ## Docs
