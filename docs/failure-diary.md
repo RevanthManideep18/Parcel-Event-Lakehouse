@@ -51,3 +51,22 @@ Real and simulated failures: what happened, why, and what changed.
 - **What:** making `commit_table` fail on purpose left 26 Parquet files on disk, while only 24 are referenced (`inspect.files()`).
 - **Impact:** no wrong answers, because readers follow the snapshot, not the folder. It does waste disk.
 - **Plan:** orphan-file cleanup in M11 (delete unreferenced files older than a safety margin, never newer ones, because those could belong to a commit still in progress).
+
+## 2026-12-01 — M5: a code bug got quarantined as "poison data", every row of it
+- **What:** after adding the `part=` argument to sinks, an old test sink without that parameter raised `TypeError` on every write. `TypeError` was classified *permanent*, so the pipeline bisected each batch down to single rows and quarantined **all** of them, with no error raised.
+- **Why it's dangerous:** an outage looked like "lots of bad data". The quarantine filled with good events, the raw table stayed empty, and nothing alerted anyone.
+- **Fix:** (1) `TypeError`, and anything else unrecognised, is now **unknown**, so the pipeline stops. (2) A poison budget: if the sink rejects more than 50% of a batch, or more than 20 rows in a run, the circuit opens. Tests: `test_code_bug_in_sink_stops_instead_of_quarantining_everything`, `test_systemic_permanent_failure_opens_the_circuit`.
+- **Lesson:** a quarantine must only catch problems that are *specific to the data*. Default to stopping.
+
+## 2026-12-01 — M5: contract allowed entity_version > int64
+- **What:** while choosing a realistic poison example: the Iceberg column is `long` (int64), but the v1 validator only checked `>= 1`. A version of 2^63 would pass the contract and then fail the sink.
+- **Fix:** the contract now enforces `1 <= entity_version <= 2^63-1` (`test_contract_now_bounds_entity_version_to_int64`). Lesson: every sink-level rejection points to a rule the contract is missing.
+
+## 2026-12-01 — M5: bisection is correct but commit-hungry
+- **Measured:** 2 poison rows in 200-row batches produced 15 sub-batch commits (`b000009.0.1.1.0.1.0.1.1`…) and 15 splits.
+- **Impact:** more snapshots and small files (see the M4 small-files note). Acceptable while poison is rare, which the breaker enforces. A dry-run check is the improvement noted in ADR-010.
+
+## 2026-12-02 — M5: the "hanging" demo was the Mac sleeping
+- **What:** the M5 demo seemed to hang for 5 to 17 minutes, twice, but always exited 0 with correct output. A 120 s `alarm` never fired.
+- **Why:** the machine went to sleep. Wall-clock time (`date +%s`) kept counting, but the alarm timer and the process were paused. Five more runs took 3.0 to 3.3 s, and three test-suite runs passed 79/79.
+- **Lesson:** measure durations with `time.monotonic()`, as the pipeline metrics do. And before you chase a deadlock, check whether time itself stopped.

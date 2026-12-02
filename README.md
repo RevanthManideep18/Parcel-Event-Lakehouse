@@ -75,7 +75,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 2 | **Event contract + seeded chaos generator** (≤10,000 events) | schema contracts, determinism, seeds, duplicates/late/out-of-order/malformed/revised | ✅ |
 | 3 | **Bounded producer → queue → micro-batch consumer** | batching, bounded queues, backpressure, auto-stop vs explicit `--watch` | ✅ |
 | 4 | **Raw events in a real Iceberg table** | catalog, metadata files, manifests, snapshots, commits vs a folder of Parquet | ✅ |
-| 5 | Validation, retry limits, quarantine | poison messages, transient vs permanent errors, dead-letter path | ⬜ |
+| 5 | **Validation, retry limits, quarantine** | poison messages, transient vs permanent errors, dead-letter path | ✅ |
 | 6 | Idempotent ingestion + persisted progress | at-least-once delivery, dedupe keys, checkpoints | ⬜ |
 | 7 | Crash between Iceberg commit and checkpoint | durable batch identity, commit evidence, recovery protocol | ⬜ |
 | 8 | DuckDB current-status projection | ordering by entity version, equal versions, conflicting payloads, determinism | ⬜ |
@@ -93,6 +93,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m02_demo   # M2: generator -> chaos -> contract check, run twice
 .venv/bin/python -m parcel_lakehouse.m03_demo   # M3: bounded run, backpressure run, 3 s watch run
 .venv/bin/python -m parcel_lakehouse.m04_demo   # M4: pipeline -> Iceberg, inspect, time travel, crash mid-commit
+.venv/bin/python -m parcel_lakehouse.m05_demo   # M5: quarantine, retries, poison isolation, fail-closed stops
 ```
 
 ## Guarantees and assumptions
@@ -121,9 +122,16 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 | The catalog survives a process restart | M4 | `test_catalog_persists_across_reopen` |
 | At most 11 `metadata.json` files are kept | M4 | `test_metadata_files_are_bounded` |
 
+| Every contract-rejected delivery is kept verbatim in the quarantine with its error codes | M5 | `test_contract_rejects_are_quarantined_not_dropped` |
+| Re-quarantining the same input does not add rows (`seen_count` goes up instead) | M5 | `test_quarantine_is_idempotent_across_reruns` |
+| Transient sink failures are retried with capped, jittered backoff, a limited number of times | M5 | `test_transient_sink_failures_are_retried_and_nothing_is_lost`, `test_retries_are_limited`, `test_backoff_is_capped_and_jittered` |
+| When retries run out, the pipeline stops; it never skips data | M5 | `test_retry_exhaustion_stops_the_pipeline` |
+| A permanent rejection quarantines only the poison rows; the rest of the batch is committed | M5 | `test_poison_rows_are_isolated_and_the_rest_committed`, `test_poison_isolation_with_real_iceberg` |
+| "Unknown" failures (`CommitStateUnknownException`, code bugs) are never retried or quarantined: the pipeline stops | M5 | `test_classify`, `test_code_bug_in_sink_stops_instead_of_quarantining_everything` |
+| A circuit breaker stops the run when too much of one batch is bad, or the quarantine grows too large | M5 | `test_systemic_permanent_failure_opens_the_circuit`, `test_flood_of_malformed_input_opens_the_circuit` |
+
 **Not guaranteed yet (known gaps):**
 - Duplicates and conflicts land in the raw table (M6, M8).
-- Rejected events are counted but not kept (M5).
 - Progress lives in memory only, so a restart re-reads the whole outbox (M6).
 - A crash mid-commit leaves orphan Parquet files (cleaned up in M11).
 - Snapshots and manifests grow with every commit (snapshot expiry in M11).
@@ -135,6 +143,7 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 data/m04/lake/catalog.db                                   SQLite catalog: table -> current metadata file
 data/m04/lake/warehouse/parcel/raw_events/metadata/        *.metadata.json, snap-*.avro (manifest lists), *-m0.avro (manifests)
 data/m04/lake/warehouse/parcel/raw_events/data/event_day=YYYY-MM-DD/*.parquet
+data/m05/state.db                                          pipeline state (SQLite): quarantine now; checkpoints from M6
 ```
 
 ## Docs

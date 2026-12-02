@@ -113,11 +113,11 @@ class IcebergSink:
         self.commits = 0
         self.skipped_empty = 0
 
-    def write_batch(self, batch_no: int, events: list[dict]) -> None:
+    def write_batch(self, batch_no: int, events: list[dict], part: str = "") -> None:
         if not events:                # all rejected: an empty commit would only add metadata
             self.skipped_empty += 1
             return
-        batch_id = f"{self.run_id}-b{batch_no:06d}"
+        batch_id = f"{self.run_id}-b{batch_no:06d}{part}"
         self.table.append(
             to_arrow(events, batch_id, self.table),
             snapshot_properties={"pel.batch_id": batch_id, "pel.rows": str(len(events))},

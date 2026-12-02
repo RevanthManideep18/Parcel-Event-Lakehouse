@@ -62,3 +62,22 @@
 - Payload-as-text means DuckDB must parse JSON in projections.
 
 **Dependency:** writing to a partitioned table with a transform needs `pyiceberg-core` (Rust bindings) in PyIceberg 0.12. A `universal2` abi3 wheel exists for macOS arm64 and Python 3.14.
+
+## ADR-010: Three failure classes, fail closed, quarantine in the state DB (M5)
+**Decision:**
+- **Transient** (`OSError`, `sqlite3.OperationalError`, `CommitFailedException`, timeouts): retry with capped exponential backoff and full jitter, up to `max_attempts=5`. Then **stop** the pipeline.
+- **Permanent** (`ValueError`, `OverflowError`, Arrow errors): no retry. Split the batch in halves until the poison rows are isolated, commit the good parts, and quarantine the poison as `SINK_REJECTED`.
+- **Unknown** (`CommitStateUnknownException`, `TypeError` and anything unrecognised): no retry and no quarantine. **Stop** immediately.
+- Contract rejects are quarantined as `CONTRACT` *before* the sink write.
+- The quarantine is a SQLite table in `state.db`. It is idempotent on `sha256(reason + raw)`, stores raw text truncated to 4 KB, and keeps best-effort `event_id`/`package_id` for triage.
+- **Circuit breaker:** stop if more than 50% of a batch (of 20 or more deliveries) is rejected, if the sink rejects more than 50% of a batch's rows, if there are more than 20 sink rejects in a run, or if the quarantine holds more than 5,000 rows.
+
+**Why:**
+- *Fail closed:* with an outbox, stopping is safe because the data waits on disk. Skipping is not safe, because it silently loses events. That is why "retries exhausted" means stop, not drop.
+- *Unknown means stop:* retrying a commit that may already have happened could duplicate it, and skipping it could lose it. M7 resolves this case by checking for commit evidence instead of guessing.
+- *Quarantine in SQLite, next to the checkpoints (M6):* quarantining rows and advancing a checkpoint can then be **one SQLite transaction**. Putting it in Iceberg would need a second commit that can't be made atomic with the raw-table commit.
+- *Circuit breaker:* a quarantine is for *rare, data-specific* problems. When "everything is poison", the cause is systemic (a code bug, a schema change, a broken upstream), and quietly quarantining it all hides the outage.
+
+**Costs:**
+- Bisection writes extra commits. Measured: 2 poison rows → 15 sub-batch commits instead of 2 batch commits.
+- Possible improvement: if the sink exposes a cheap dry run (convert to Arrow without committing), use it to find poison rows without committing.

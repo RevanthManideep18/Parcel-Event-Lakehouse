@@ -71,3 +71,14 @@ Rule of thumb: **`entity_version` decides state** (what is true now); **`event_t
 **Q2:** The raw table has 2,128 rows but only 2,018 distinct `event_id`s and 2,000 distinct `(package_id, entity_version)`. What do the gaps 2,128 → 2,018 and 2,018 → 2,000 each represent? Should the *raw* table remove them, or a later layer? Give one reason.
 
 **Your answers:** _(pending)_
+
+## M5: Validation, retry limits, quarantine
+
+**Exercise:** in `m05_demo.py` scenario 1, change `transient_times=2` to `transient_times=5` (with `max_attempts=4`). Predict what happens *before* running it: which batch stops the run, how many rows reach Iceberg, and what the quarantine contains. Then run it and compare.
+
+**Q1:** When the sink is down for good, the pipeline *stops* after 4 attempts instead of skipping the batch and moving on. Why is stopping the right choice for *this* system, and what would have to be true for "skip and continue" to be acceptable?
+
+**Q2:** A `CommitStateUnknownException` means "your commit may or may not have landed". Why is retrying it dangerous, why is skipping it dangerous, and what information would you need to decide safely? (This is the heart of M7.)
+
+**Your answers:** _(pending)_
+

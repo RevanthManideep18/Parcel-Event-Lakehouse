@@ -54,3 +54,13 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Orphan file (M4):** a data file written by a commit that never completed. It sits on disk, but no snapshot references it, so readers never see it.
 - **Small files problem (M4):** many tiny files make reads slow and metadata large. The fix is compaction: rewriting many small files into a few large ones.
 - **Raw / bronze layer (M4):** the first table, which stores events as received, duplicates included, so that everything later can be rebuilt from it.
+
+- **Transient vs permanent failure (M5):** "might work if I try again later" vs "this data will never be accepted". Retrying a permanent failure can never succeed and blocks everything behind it.
+- **Retry with backoff (M5):** wait longer after each failed attempt (×2), up to a cap. **Full jitter** picks a random wait between 0 and that limit, so many clients don't all retry at the same instant (the *thundering herd*).
+- **Retry limit (M5):** the maximum number of attempts. After it, you stop or escalate; you never retry forever.
+- **Fail closed vs fail open (M5):** on failure, stop and protect correctness (closed) vs carry on and risk silent data loss (open). We fail closed, which only works because the outbox holds the backlog safely.
+- **Poison message / poison pill (M5):** one record that always fails. If it isn't isolated it blocks the whole stream, because every retry hits it again.
+- **Quarantine / dead-letter queue (DLQ) (M5):** where rejected records are kept *verbatim*, with the reason, so they can be inspected, fixed and replayed later.
+- **Bisection (M5):** split a failing batch in halves recursively until the failing rows are isolated. Takes about log2(n) extra rounds per poison row.
+- **Circuit breaker (M5):** an automatic stop when the failure rate says the problem is systemic, not just a few bad records.
+- **CommitStateUnknown (M5):** the client doesn't know whether its commit landed, for example because the connection dropped after sending. It is the most dangerous failure class: retrying may duplicate the commit and skipping may lose it.

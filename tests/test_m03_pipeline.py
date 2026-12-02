@@ -7,6 +7,7 @@ import pytest
 
 from parcel_lakehouse import chaos, contract, generator, opdb
 from parcel_lakehouse.pipeline import ListSink, Pipeline, PipelineConfig
+from parcel_lakehouse.resilience import RetriesExhausted, RetryPolicy
 
 NO_CHAOS = chaos.ChaosConfig(p_duplicate=0, p_late=0, p_malformed=0, p_conflict=0, reorder_window=0)
 
@@ -126,18 +127,20 @@ def test_watch_seconds_ends_watch_mode(db):
 
 def test_sink_failure_stops_both_threads_and_raises(db):
     class Exploding(ListSink):
-        def write_batch(self, n, events):
+        def write_batch(self, n, events, part=""):
             if n == 3:
                 raise OSError("disk full (simulated)")
-            super().write_batch(n, events)
+            super().write_batch(n, events, part)
 
-    p = Pipeline(db, Exploding(), PipelineConfig(batch_size=20, queue_maxsize=8))
+    # Since M5, OSError is TRANSIENT: retried max_attempts times, then the pipeline stops.
+    p = Pipeline(db, Exploding(), PipelineConfig(batch_size=20, queue_maxsize=8),
+                 retry=RetryPolicy(max_attempts=3, base_delay_s=0.001))
     box = {}
 
     def go():
         try:
             p.run()
-        except OSError as e:
+        except RetriesExhausted as e:
             box["err"] = e
 
     t = threading.Thread(target=go, daemon=True)

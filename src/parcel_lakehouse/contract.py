@@ -23,6 +23,7 @@ CONTRACT_FIELDS = ("event_id", "package_id", "entity_version", "event_time",
 EVENT_TYPES = frozenset({"PACKAGE_STATUS_CHANGED", "PACKAGE_STATUS_CORRECTED"})
 SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
 PACKAGE_ID_RE = re.compile(r"^PKG-\d{6}$")
+INT64_MAX = 2**63 - 1   # Iceberg "long"; a bigger version would poison the sink (M5)
 
 
 @dataclass(frozen=True)
@@ -82,7 +83,7 @@ def validate(raw: str | bytes | dict) -> tuple[Event | None, list[str]]:
         errors.append("BAD:event_id")
     if not (isinstance(raw["package_id"], str) and PACKAGE_ID_RE.match(raw["package_id"])):
         errors.append("BAD:package_id")
-    if not (_is_int(raw["entity_version"]) and raw["entity_version"] >= 1):
+    if not (_is_int(raw["entity_version"]) and 1 <= raw["entity_version"] <= INT64_MAX):
         errors.append("BAD:entity_version")
     if not _is_utc_iso(raw["event_time"]):
         errors.append("BAD:event_time")
