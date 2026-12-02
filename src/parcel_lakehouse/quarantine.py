@@ -23,12 +23,12 @@ from pathlib import Path
 from parcel_lakehouse.opdb import utc_now_iso
 
 MAX_RAW_CHARS = 4_096
-CONTRACT, SINK_REJECTED = "CONTRACT", "SINK_REJECTED"
+CONTRACT, SINK_REJECTED, DUPLICATE_CONFLICT = "CONTRACT", "SINK_REJECTED", "DUPLICATE_CONFLICT"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS quarantine (
     quarantine_id  TEXT PRIMARY KEY,
-    reason         TEXT NOT NULL CHECK (reason IN ('CONTRACT', 'SINK_REJECTED')),
+    reason         TEXT NOT NULL CHECK (reason IN ('CONTRACT', 'SINK_REJECTED', 'DUPLICATE_CONFLICT')),
     error_codes    TEXT NOT NULL CHECK (json_valid(error_codes)),
     raw            TEXT NOT NULL,           -- possibly truncated
     raw_chars      INTEGER NOT NULL,        -- original length

@@ -70,3 +70,20 @@ Real and simulated failures: what happened, why, and what changed.
 - **What:** the M5 demo seemed to hang for 5 to 17 minutes, twice, but always exited 0 with correct output. A 120 s `alarm` never fired.
 - **Why:** the machine went to sleep. Wall-clock time (`date +%s`) kept counting, but the alarm timer and the process were paused. Five more runs took 3.0 to 3.3 s, and three test-suite runs passed 79/79.
 - **Lesson:** measure durations with `time.monotonic()`, as the pipeline metrics do. And before you chase a deadlock, check whether time itself stopped.
+
+## 2026-12-02 — M6: the restarted transport reused "random" event IDs
+- **What:** the first full M6 demo quarantined 6 rows as `DUPLICATE_CONFLICT`, e.g. `PKG-000267 v5 DELIVERED` under an `event_id` first seen in batch 1 for a different package. None of these IDs exist in the outbox.
+- **Why:** they were the transport's *conflict copies*, whose IDs come from the chaos RNG. On restart the transport was rebuilt with the **same seed**, so it issued the same sequence of IDs again, attached to different events.
+- **Who caught it:** the new `content_sha` check. Plain `event_id` dedupe would have **silently dropped** those deliveries as "duplicates".
+- **Fix:** derive the transport seed from the resume position (fresh runs are unchanged, so M2's hashes still match). Regression test: `test_restart_does_not_reuse_transport_ids`.
+- **Real-world lesson:** never reseed an ID generator deterministically on restart. Use `uuid4` from the OS, or IDs that include a durable component.
+
+## 2026-12-02 — M6: the checkpoint lagged 1,193 rows behind the reader
+- **What:** after the power cut at batch 6, the reader had read to seq 1,325 but the checkpoint was at seq 132.
+- **Why:** an early outbox row was among the "late" deliveries (held for 300–1,500 positions). The low watermark can't pass it until it is written.
+- **Impact:** a correct but expensive restart: 1,868 rows re-read and 905 dropped as already seen.
+- **Options, not taken yet:** smaller `late_max`; or park late events in durable storage so the checkpoint can move past them. That is the idea behind Kafka's separate retry topics, and the reason Flink keeps state in its checkpoints.
+
+## 2026-12-02 — M6: crash between the Iceberg commit and the state commit duplicates a batch (open until M7)
+- **Evidence:** `data/m06/gap`. Batch 4 committed to Iceberg, then the process died before `record_batch()`. The restart re-delivered and rewrote it: 200 event_ids stored twice, and snapshot history shows `raw_ingest-b000004` **twice**.
+- **That duplicate batch_id is the clue for M7:** Iceberg already records which batches it committed.

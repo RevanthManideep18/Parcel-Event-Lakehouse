@@ -25,7 +25,7 @@ import json
 import random
 import uuid
 from dataclasses import dataclass
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from parcel_lakehouse.opdb import VALID_STATUSES
 
@@ -83,7 +83,10 @@ def _conflicting(ev: dict, rng: random.Random) -> str:
     return _dumps(bad)
 
 
-def deliver(events: Iterable[dict], cfg: ChaosConfig = ChaosConfig()) -> Iterator[Delivery]:
+def deliver(events: Iterable[dict], cfg: ChaosConfig = ChaosConfig(),
+            on_schedule: Callable[[int, int], None] | None = None) -> Iterator[Delivery]:
+    """on_schedule(source_seq, copies) is called once per input event, BEFORE any of its
+    deliveries are yielded: copies = how many deliveries this event turned into."""
     rng = random.Random(cfg.seed)
     heap: list[tuple[int, int, Delivery]] = []   # (release_position, tiebreak, delivery)
     tiebreak = 0
@@ -94,6 +97,7 @@ def deliver(events: Iterable[dict], cfg: ChaosConfig = ChaosConfig()) -> Iterato
         tiebreak += 1
 
     pos = 0
+    scheduled_before = 0
     for pos, ev in enumerate(events):
         clean = _dumps(ev)
         jitter = rng.randint(0, cfg.reorder_window)
@@ -107,6 +111,9 @@ def deliver(events: Iterable[dict], cfg: ChaosConfig = ChaosConfig()) -> Iterato
             hold(pos + rng.randint(0, cfg.reorder_window), Delivery(_corrupt(ev, rng), "malformed", pos))
         if rng.random() < cfg.p_conflict:
             hold(pos + rng.randint(1, cfg.reorder_window), Delivery(_conflicting(ev, rng), "conflict", pos))
+        if on_schedule is not None:
+            on_schedule(pos, tiebreak - scheduled_before)
+        scheduled_before = tiebreak
 
         while heap and (heap[0][0] <= pos or len(heap) > cfg.max_in_flight):
             yield heapq.heappop(heap)[2]

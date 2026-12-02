@@ -25,12 +25,20 @@ Failure handling (M5), inside each flush:
                                 commit the good parts, quarantine the poison (SINK_REJECTED)
   5. sink write, unknown     -> STOP immediately (the commit may or may not have happened; M7)
 
-Known gaps, on purpose (later milestones):
-  M6 dedupe + persisted progress (duplicates reach the sink; progress is in memory only)
+Progress + idempotency (M6, only when a StateStore is given):
+  * every queue item is an Envelope(raw, outbox_seq); a ProgressTracker turns finished
+    deliveries into a safe checkpoint (the contiguous low watermark of outbox seqs)
+  * before writing, event_ids already in state.seen_events are dropped (same content)
+    or quarantined (same id, DIFFERENT content: DUPLICATE_CONFLICT)
+  * after the sink write: ONE SQLite transaction records the new event_ids + checkpoint
+  * a restart resumes after the checkpoint and continues the batch numbering
+
+Known gap, on purpose: sink commit and state transaction are two systems (M7).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import queue
@@ -42,12 +50,22 @@ from pathlib import Path
 from typing import Protocol
 
 from parcel_lakehouse import chaos, contract, opdb
-from parcel_lakehouse.quarantine import CONTRACT, SINK_REJECTED, MemoryQuarantine, QuarantineItem
+from parcel_lakehouse.quarantine import (CONTRACT, DUPLICATE_CONFLICT, SINK_REJECTED,
+                                         MemoryQuarantine, QuarantineItem)
+from parcel_lakehouse.state import ProgressTracker, StateStore, content_sha
 from parcel_lakehouse.resilience import (CircuitOpen, PermanentSinkError, RetryPolicy,
                                          call_with_retry)
 
 log = logging.getLogger("pipeline")
 _END = object()   # "no more data" marker; a unique object can't be confused with real data
+
+
+@dataclass(frozen=True)
+class Envelope:
+    """What travels through the queue: the raw text plus TRANSPORT metadata (like a Kafka
+    offset). The consumer may use outbox_seq for progress, never to judge content."""
+    raw: str
+    outbox_seq: int
 
 
 class Sink(Protocol):
@@ -68,6 +86,7 @@ class PipelineConfig:
     max_reject_fraction: float = 0.5  # circuit breaker: stop if more of one batch is bad ...
     breaker_min_batch: int = 20       # ... but only judge batches at least this big
     max_sink_rejects_per_run: int = 20  # poison should be rare; more means a systemic fault
+    crash_after_sink_commit_batch: int | None = None   # test hook: die between the 2 commits
 
     def __post_init__(self):
         if self.queue_maxsize < 1 or self.batch_size < 1 or self.page_size < 1:
@@ -88,6 +107,12 @@ class Metrics:
     sink_retries: int = 0
     sink_splits: int = 0
     sink_commits_ok: int = 0
+    duplicates_dropped: int = 0
+    duplicate_conflicts: int = 0
+    resumed_from_seq: int = 0
+    checkpoint_seq: int = 0
+    checkpoints_saved: int = 0
+    first_batch_no: int = 0
     batches: int = 0
     max_batch_len: int = 0
     max_queue_depth: int = 0
@@ -109,12 +134,27 @@ class Pipeline:
     def __init__(self, db_path: str | Path, sink: Sink,
                  cfg: PipelineConfig = PipelineConfig(),
                  chaos_cfg: chaos.ChaosConfig = chaos.ChaosConfig(),
-                 quarantine=None, retry: RetryPolicy = RetryPolicy()):
+                 quarantine=None, retry: RetryPolicy = RetryPolicy(),
+                 state: StateStore | None = None, consumer: str = "raw_ingest"):
         self.db_path, self.sink, self.cfg, self.chaos_cfg = Path(db_path), sink, cfg, chaos_cfg
         self.quarantine = quarantine if quarantine is not None else MemoryQuarantine()
         self.retry = retry
         self._retry_rng = random.Random(retry.seed)
         self.metrics = Metrics()
+        self.state, self.consumer = state, consumer
+        cp = state.load_checkpoint(consumer) if state else None
+        start_seq = cp.last_outbox_seq if cp else 0
+        self._next_batch_no = (cp.last_batch_no if cp else 0) + 1
+        self.metrics.last_outbox_seq = self.metrics.resumed_from_seq = start_seq
+        self.metrics.checkpoint_seq = start_seq
+        self.metrics.first_batch_no = self._next_batch_no
+        self._tracker = ProgressTracker(start_seq)
+        if start_seq:
+            # The simulated transport draws "random" ids from a seeded RNG. Restarting it with
+            # the SAME seed would hand out the same ids again for different events (id reuse,
+            # caught as DUPLICATE_CONFLICT in the first M6 demo). A real producer must never
+            # reseed its id generator on restart; our simulation derives a new seed instead.
+            self.chaos_cfg = dataclasses.replace(chaos_cfg, seed=chaos_cfg.seed + 7919 * start_seq)
         self._q: queue.Queue = queue.Queue(maxsize=cfg.queue_maxsize)
         self._stop = threading.Event()    # graceful: stop reading new rows, finish in-flight
         self._abort = threading.Event()   # error: everybody exit now
@@ -124,6 +164,7 @@ class Pipeline:
     def run(self) -> Metrics:
         m = self.metrics
         m.started_at = time.monotonic()
+        self._check_checkpoint_vs_source()
         threads = [threading.Thread(target=self._produce, name="producer"),
                    threading.Thread(target=self._consume, name="consumer")]
         for t in threads:
@@ -143,15 +184,31 @@ class Pipeline:
             raise self._errors[0]
         return m
 
+    def _check_checkpoint_vs_source(self) -> None:
+        """A checkpoint beyond the newest outbox row means op.db was replaced or reset.
+        Resuming would silently skip new rows that reuse those seq numbers."""
+        if not self.metrics.resumed_from_seq:
+            return
+        c = opdb.connect(self.db_path)
+        try:
+            top = c.execute("SELECT coalesce(max(outbox_seq), 0) FROM outbox").fetchone()[0]
+        finally:
+            c.close()
+        if self.metrics.resumed_from_seq > top:
+            raise ValueError(f"checkpoint {self.metrics.resumed_from_seq} is ahead of the outbox "
+                             f"(max seq {top}): the source was reset; refusing to resume")
+
     def stop(self) -> None:
         if not self.metrics.stop_reason:
             self.metrics.stop_reason = "stop() called"
         self._stop.set()
 
     # ------------------------------------------------------------ producer side
-    def _outbox_stream(self):
+    def _outbox_stream(self, seq_by_pos: dict[int, int]):
         """Lazily page through the outbox.  Runs inside the producer thread, so the
-        SQLite connection is created and used by one thread only."""
+        SQLite connection is created and used by one thread only.  Records which outbox
+        seq each stream position came from (the transport only knows positions)."""
+        pos = 0
         cfg, m = self.cfg, self.metrics
         conn = opdb.connect(self.db_path)
         deadline = (time.monotonic() + cfg.watch_seconds) if cfg.watch_seconds else None
@@ -161,6 +218,8 @@ class Pipeline:
                 for seq, ev in page:
                     m.last_outbox_seq = seq
                     m.outbox_rows_read += 1
+                    seq_by_pos[pos] = seq
+                    pos += 1
                     yield ev
                 if page:
                     continue
@@ -197,11 +256,22 @@ class Pipeline:
             m.producer_blocked_s += time.monotonic() - t0
 
     def _produce(self) -> None:
+        seq_by_pos: dict[int, int] = {}     # stream position -> outbox seq (in-flight only)
+        left_by_pos: dict[int, int] = {}    # deliveries still to emit per position
+
+        def on_schedule(pos: int, copies: int) -> None:
+            left_by_pos[pos] = copies
+            self._tracker.register(seq_by_pos[pos], copies)
+
         try:
-            for d in chaos.deliver(self._outbox_stream(), self.chaos_cfg):
-                if not self._put(d.raw):        # the consumer only ever sees raw text
+            for d in chaos.deliver(self._outbox_stream(seq_by_pos), self.chaos_cfg,
+                                   on_schedule=on_schedule):
+                if not self._put(Envelope(d.raw, seq_by_pos[d.source_seq])):
                     return
                 self.metrics.deliveries_enqueued += 1
+                left_by_pos[d.source_seq] -= 1
+                if not left_by_pos[d.source_seq]:          # keep the maps bounded
+                    del left_by_pos[d.source_seq], seq_by_pos[d.source_seq]
             self._put(_END)
         except BaseException as e:   # noqa: BLE001 — must never die silently
             log.exception("producer failed")
@@ -211,7 +281,7 @@ class Pipeline:
     # ------------------------------------------------------------ consumer side
     def _consume(self) -> None:
         cfg = self.cfg
-        batch: list[str] = []
+        batch: list[Envelope] = []
         batch_started = 0.0
         try:
             while not self._abort.is_set():
@@ -246,50 +316,94 @@ class Pipeline:
             self._errors.append(e)
             self._abort.set()
 
-    def _flush(self, raws: list[str]) -> None:
+    def _flush(self, envs: list[Envelope]) -> None:
         m, cfg = self.metrics, self.cfg
-        batch_no = m.batches + 1
+        batch_no = self._next_batch_no
         ingestion_time = opdb.utc_now_iso()   # one stamp per micro-batch
-        valid: list[dict] = []
+        valid: list[tuple[dict, str]] = []    # (row, content_sha)
         valid_raw: dict[str, str] = {}        # event_id -> raw, to quarantine sink rejects verbatim
         rejects: list[QuarantineItem] = []
-        for raw in raws:
-            ev, errs = contract.validate(raw)
+        for env in envs:
+            ev, errs = contract.validate(env.raw)
             if ev is None:
                 m.rejected += 1
                 for code in errs:
                     m.rejected_by_code[code] = m.rejected_by_code.get(code, 0) + 1
-                rejects.append(QuarantineItem(CONTRACT, errs, raw))
+                rejects.append(QuarantineItem(CONTRACT, errs, env.raw))
                 continue
             row = dict(ev.__dict__)
             row["ingestion_time"] = ingestion_time
-            valid.append(row)
-            valid_raw.setdefault(ev.event_id, raw)
+            valid.append((row, content_sha(ev.to_json())))
+            valid_raw.setdefault(ev.event_id, env.raw)
 
         # 1) keep the evidence first; 2) then judge whether something systemic is wrong
         total_q = self.quarantine.add(rejects, batch_no)
         m.quarantined_contract += len(rejects)
-        if len(raws) >= cfg.breaker_min_batch and len(rejects) / len(raws) > cfg.max_reject_fraction:
-            raise CircuitOpen(f"batch {batch_no}: {len(rejects)}/{len(raws)} deliveries rejected")
+        if len(envs) >= cfg.breaker_min_batch and len(rejects) / len(envs) > cfg.max_reject_fraction:
+            raise CircuitOpen(f"batch {batch_no}: {len(rejects)}/{len(envs)} deliveries rejected")
         if total_q > self.quarantine.max_rows:
             raise CircuitOpen(f"quarantine holds {total_q} rows > max_rows={self.quarantine.max_rows}")
 
+        # 3) idempotency: drop what was already written (only with persisted state)
+        to_write = self._dedupe(valid, batch_no) if self.state else valid
+        sha_by_id = {row["event_id"]: sha for row, sha in to_write}
+
         if cfg_delay := cfg.consumer_delay_s:
             time.sleep(cfg_delay)
-        m.batches = batch_no
-        m.max_batch_len = max(m.max_batch_len, len(raws))
-        budget = [max(1, int(len(valid) * cfg.max_reject_fraction))]  # poison rows allowed
-        written = self._write_isolating_poison(batch_no, valid, "", valid_raw, budget)
-        m.valid += written
-        log.debug("batch %d: %d raw, %d written", batch_no, len(raws), written)
+        m.batches += 1
+        m.max_batch_len = max(m.max_batch_len, len(envs))
+        rows = [row for row, _ in to_write]
+        budget = [max(1, int(len(rows) * cfg.max_reject_fraction))]  # poison rows allowed
+        written = self._write_isolating_poison(batch_no, rows, "", valid_raw, budget)
+        m.valid += len(written)
+
+        if cfg.crash_after_sink_commit_batch == batch_no:
+            raise opdb.SimulatedCrash(f"crash after sink commit of batch {batch_no}, "
+                                      f"before the state transaction")
+
+        # 4) every delivery in this batch is now durably handled -> move the watermark
+        for env in envs:
+            self._tracker.done(env.outbox_seq)
+        m.checkpoint_seq = self._tracker.watermark
+        if self.state:
+            self.state.record_batch(self.consumer, batch_no, m.checkpoint_seq,
+                                    [(r["event_id"], sha_by_id[r["event_id"]]) for r in written])
+            m.checkpoints_saved += 1
+        self._next_batch_no += 1
+        log.debug("batch %d: %d deliveries, %d written, checkpoint %d",
+                  batch_no, len(envs), len(written), m.checkpoint_seq)
+
+    def _dedupe(self, valid: list[tuple[dict, str]], batch_no: int) -> list[tuple[dict, str]]:
+        """Keep the first copy of each event_id that state.db has never seen.
+        Same id + same content  -> a harmless duplicate: drop and count it.
+        Same id + other content -> not a duplicate but a contradiction: quarantine it."""
+        m = self.metrics
+        known = self.state.lookup([row["event_id"] for row, _ in valid])
+        keep, conflicts = [], []
+        for row, sha in valid:
+            eid = row["event_id"]
+            prev = known.get(eid)
+            if prev is None:
+                known[eid] = sha               # first copy in this batch wins
+                keep.append((row, sha))
+            elif prev == sha:
+                m.duplicates_dropped += 1
+            else:
+                m.duplicate_conflicts += 1
+                conflicts.append(QuarantineItem(
+                    DUPLICATE_CONFLICT, [f"event_id reused with different content (seen sha {prev[:12]})"],
+                    json.dumps({k: v for k, v in row.items() if k != "ingestion_time"},
+                               sort_keys=True, separators=(",", ":"))))
+        self.quarantine.add(conflicts, batch_no)
+        return keep
 
     def _write_isolating_poison(self, batch_no: int, rows: list[dict], part: str,
-                                raw_by_id: dict[str, str], budget: list[int]) -> int:
+                                raw_by_id: dict[str, str], budget: list[int]) -> list[dict]:
         """Write rows; on a PERMANENT failure split in halves until the poison is isolated.
-        Returns how many rows were committed. Transient retries happen inside each attempt."""
+        Returns the rows that were committed. Transient retries happen inside each attempt."""
         if not rows:
             self.sink.write_batch(batch_no, rows, part=part)   # lets sinks count empty batches
-            return 0
+            return []
 
         def on_retry(attempt, exc, delay):
             self.metrics.sink_retries += 1
@@ -300,7 +414,7 @@ class Pipeline:
             call_with_retry(lambda: self.sink.write_batch(batch_no, rows, part=part), self.retry,
                             rng=self._retry_rng, abort=self._abort, on_retry=on_retry)
             self.metrics.sink_commits_ok += 1
-            return len(rows)
+            return rows
         except PermanentSinkError as e:
             if len(rows) == 1:
                 budget[0] -= 1
@@ -316,7 +430,7 @@ class Pipeline:
                 self.metrics.quarantined_sink += 1
                 log.warning("batch %d%s: quarantined poison row %s (%s)",
                             batch_no, part, r["event_id"], e)
-                return 0
+                return []
             self.metrics.sink_splits += 1
             mid = len(rows) // 2
             return (self._write_isolating_poison(batch_no, rows[:mid], f"{part}.0", raw_by_id, budget)

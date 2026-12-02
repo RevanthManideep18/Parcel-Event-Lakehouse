@@ -82,3 +82,13 @@ Rule of thumb: **`entity_version` decides state** (what is true now); **`event_t
 
 **Your answers:** _(pending)_
 
+## M6: Idempotent ingestion + persisted progress
+
+**Exercise:** run `m06_demo`, then open `data/m06/state.db` (`sqlite3 data/m06/state.db`). Run `SELECT * FROM checkpoints;` and `SELECT batch_no, count(*) FROM seen_events GROUP BY 1 ORDER BY 1;`. Which batch has the most rows, and why does batch 6 appear even though the first run crashed while writing it?
+
+**Q1:** Why does the checkpoint use the *lowest unfinished* outbox seq instead of the *highest seq read so far*? Describe exactly what would be lost after a crash if we saved "highest seq read".
+
+**Q2:** The pipeline saves progress *after* writing (at-least-once) and makes writes idempotent. What would go wrong if it saved progress *before* writing instead? And why do we still get 200 duplicate rows in scenario 6, even with the dedupe index?
+
+**Your answers:** _(pending)_
+

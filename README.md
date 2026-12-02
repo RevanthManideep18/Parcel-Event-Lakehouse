@@ -76,7 +76,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 3 | **Bounded producer → queue → micro-batch consumer** | batching, bounded queues, backpressure, auto-stop vs explicit `--watch` | ✅ |
 | 4 | **Raw events in a real Iceberg table** | catalog, metadata files, manifests, snapshots, commits vs a folder of Parquet | ✅ |
 | 5 | **Validation, retry limits, quarantine** | poison messages, transient vs permanent errors, dead-letter path | ✅ |
-| 6 | Idempotent ingestion + persisted progress | at-least-once delivery, dedupe keys, checkpoints | ⬜ |
+| 6 | **Idempotent ingestion + persisted progress** | at-least-once delivery, dedupe keys, checkpoints | ✅ |
 | 7 | Crash between Iceberg commit and checkpoint | durable batch identity, commit evidence, recovery protocol | ⬜ |
 | 8 | DuckDB current-status projection | ordering by entity version, equal versions, conflicting payloads, determinism | ⬜ |
 | 9 | Event-time windows + late corrections | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ⬜ |
@@ -94,6 +94,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m03_demo   # M3: bounded run, backpressure run, 3 s watch run
 .venv/bin/python -m parcel_lakehouse.m04_demo   # M4: pipeline -> Iceberg, inspect, time travel, crash mid-commit
 .venv/bin/python -m parcel_lakehouse.m05_demo   # M5: quarantine, retries, poison isolation, fail-closed stops
+.venv/bin/python -m parcel_lakehouse.m06_demo   # M6: crash, resume from checkpoint, no duplicates; the M7 gap
 ```
 
 ## Guarantees and assumptions
@@ -130,9 +131,16 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 | "Unknown" failures (`CommitStateUnknownException`, code bugs) are never retried or quarantined: the pipeline stops | M5 | `test_classify`, `test_code_bug_in_sink_stops_instead_of_quarantining_everything` |
 | A circuit breaker stops the run when too much of one batch is bad, or the quarantine grows too large | M5 | `test_systemic_permanent_failure_opens_the_circuit`, `test_flood_of_malformed_input_opens_the_circuit` |
 
+| The checkpoint never moves past an outbox row that isn't fully handled, even with reordering and late events | M6 | `test_checkpoint_never_passes_an_unwritten_event`, `test_watermark_only_advances_over_contiguous_finished_seqs` |
+| A restart resumes after the checkpoint, and batch numbers continue | M6 | `test_resume_reads_only_new_rows_and_continues_batch_numbers`, `test_second_run_reads_nothing_new` |
+| An `event_id` is written at most once, across duplicates and across a crash *before* the sink commit | M6 | `test_duplicates_are_dropped_within_a_run`, `test_crash_before_sink_commit_then_restart_gives_exactly_one_copy`, `test_iceberg_crash_and_resume_has_no_duplicate_event_ids` |
+| A reused `event_id` with different content is quarantined, not written | M6 | `test_same_event_id_with_different_content_is_quarantined`, `test_restart_does_not_reuse_transport_ids` |
+| Seen event IDs and the checkpoint are recorded in one SQLite transaction | M6 | `test_record_batch_is_all_or_nothing` |
+| A checkpoint ahead of the outbox (source reset) is refused | M6 | `test_checkpoint_ahead_of_source_is_refused` |
+
 **Not guaranteed yet (known gaps):**
-- Duplicates and conflicts land in the raw table (M6, M8).
-- Progress lives in memory only, so a restart re-reads the whole outbox (M6).
+- A crash **after** the Iceberg commit but **before** the state transaction duplicates that batch on restart (M7). Pinned by `test_crash_between_sink_commit_and_state_commit_duplicates_until_m7`.
+- Conflicts (new `event_id`, existing package and version) land in the raw table (M8).
 - A crash mid-commit leaves orphan Parquet files (cleaned up in M11).
 - Snapshots and manifests grow with every commit (snapshot expiry in M11).
 
@@ -143,7 +151,7 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 data/m04/lake/catalog.db                                   SQLite catalog: table -> current metadata file
 data/m04/lake/warehouse/parcel/raw_events/metadata/        *.metadata.json, snap-*.avro (manifest lists), *-m0.avro (manifests)
 data/m04/lake/warehouse/parcel/raw_events/data/event_day=YYYY-MM-DD/*.parquet
-data/m05/state.db                                          pipeline state (SQLite): quarantine now; checkpoints from M6
+data/m06/state.db                                          pipeline state (SQLite): quarantine, checkpoints, seen_events
 ```
 
 ## Docs

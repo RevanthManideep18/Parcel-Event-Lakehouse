@@ -64,3 +64,14 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Bisection (M5):** split a failing batch in halves recursively until the failing rows are isolated. Takes about log2(n) extra rounds per poison row.
 - **Circuit breaker (M5):** an automatic stop when the failure rate says the problem is systemic, not just a few bad records.
 - **CommitStateUnknown (M5):** the client doesn't know whether its commit landed, for example because the connection dropped after sending. It is the most dangerous failure class: retrying may duplicate the commit and skipping may lose it.
+
+- **Checkpoint / offset (M6):** a saved "I have finished everything up to here", so a restart continues from there instead of from the beginning.
+- **Low watermark, progress sense (M6):** the highest position with *everything before it* finished. With out-of-order work, it is lower than "the highest position seen". (A different "watermark", for event time, arrives in M9.)
+- **Envelope / transport metadata (M6):** data *about* a message (its outbox seq, like a Kafka partition and offset), kept separate from the message content.
+- **At-least-once delivery (M6):** nothing is lost, but some things may arrive twice. That's what you get when you save progress *after* doing the work.
+- **At-most-once delivery (M6):** save progress *before* doing the work. Nothing is duplicated, but a crash loses the work. Almost never what you want for business events.
+- **Idempotent operation (M6):** doing it twice has the same effect as doing it once. Here, writing an already-seen `event_id` is a no-op.
+- **Effectively-once (M6):** at-least-once delivery plus idempotent processing, so the *result* is as if each event were processed exactly once. That is the honest name for what we build. It is not exactly-once *delivery*.
+- **Dedupe index (M6):** a store of IDs already processed (`seen_events`). It needs a retention policy in long-running systems.
+- **Content hash (M6):** a fingerprint (SHA-256) of the canonical event. Same ID with the same hash is a duplicate; same ID with a different hash is a conflict.
+- **Replay overlap (M6):** after a restart, the events between the checkpoint and the crash point are delivered again. Larger when the checkpoint lags.

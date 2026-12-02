@@ -81,3 +81,26 @@
 **Costs:**
 - Bisection writes extra commits. Measured: 2 poison rows → 15 sub-batch commits instead of 2 batch commits.
 - Possible improvement: if the sink exposes a cheap dry run (convert to Arrow without committing), use it to find poison rows without committing.
+
+## ADR-011: Checkpoint = contiguous low watermark; dedupe index next to it (M6)
+**Decision:**
+- Each queue item is an `Envelope(raw, outbox_seq)`. The seq is *transport metadata*, like a Kafka offset.
+- The transport reports how many deliveries it made from each outbox row (`on_schedule`). A `ProgressTracker` marks deliveries done after their batch is durably handled.
+- The checkpoint is the highest seq **S** such that every seq ≤ S is finished.
+- After each batch, `state.record_batch()` writes the new `(event_id, content_sha)` pairs to `seen_events` **and** moves the checkpoint, in one SQLite transaction.
+- Before writing, rows whose `event_id` is already in `seen_events` (or earlier in the same batch) are dropped if the content is identical, and quarantined as `DUPLICATE_CONFLICT` if it differs.
+- Batch numbers persist (`last_batch_no`), so batch IDs like `raw_ingest-b000017` stay unique across restarts.
+
+**Why:**
+- *Out-of-order safety:* "highest seq seen" would skip late events on restart. The low watermark trades extra re-reading for zero loss.
+- *Idempotent writes turn at-least-once delivery into effectively-once results:* the dedupe index makes re-delivery harmless.
+- `content_sha` separates a true duplicate from a dangerous reuse of an ID.
+
+**Costs:**
+- **Checkpoint lag equals the longest transport delay.** Measured: one event held for up to 1,500 positions kept the checkpoint at seq 132 while the reader was at 1,325, so the restart re-read 1,868 rows and dropped 905 already-written ones.
+- `seen_events` grows by one row per event. That's fine at ≤10k; production would expire IDs older than a dedupe window.
+- `event_id` dedupe does nothing for conflicts (new IDs); that's M8.
+
+**Not solved here:** the Iceberg commit and the SQLite transaction are separate (ADR-004, M7).
+
+**Simulation note:** on resume the transport seed is derived from the resume position, because restarting with the same seed reused "random" IDs (see the failure diary).
