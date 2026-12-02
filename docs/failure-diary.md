@@ -1,0 +1,53 @@
+# Failure diary
+
+Real and simulated failures: what happened, why, and what changed.
+
+## 2026-12-01 — M1: dual write loses an event (simulated, on purpose)
+- **What:** `naive_record_status_change` committed `PKG-000001 → PICKED_UP (v2)`, then "crashed" before inserting the outbox row.
+- **Evidence:** `data/m01/naive.db`. `packages` is at v2, but `outbox` only has v1. The orphan check query returns `('PKG-000001', 2)`.
+- **Impact:** downstream would never learn about the pickup. Delivery metrics would be silently wrong, with no error anywhere.
+- **Fix:** transactional outbox (ADR-001). The same crash in `record_status_change` rolls back both writes. Pinned by the tests `test_naive_dual_write_loses_an_event` and `test_crash_before_commit_leaves_no_trace`.
+
+## 2026-12-01 — Setup note
+- A virtualenv can't be moved (its scripts store absolute paths). It was created in the wrong folder and had to be rebuilt in `Project 3`.
+
+## 2026-12-01 — M2: "durable" commits that are suspiciously fast
+- **What:** the generator ran about 8.5k separate `BEGIN IMMEDIATE … COMMIT` transactions with `synchronous=FULL` in 0.88 s, about 0.1 ms per commit. A real flush to the drive usually takes much longer.
+- **Why:** on macOS, `fsync()` hands the data to the drive but doesn't force the drive to empty its cache. SQLite only does that with `PRAGMA fullfsync=ON` (`F_FULLFSYNC`).
+- **Impact:** commits survive a *process* crash (our test model), but not necessarily a *power cut*.
+- **Action:** narrowed the durability claim in the README assumptions; benchmark `fullfsync` on vs off in M12. Lesson: when a measurement looks too good, find out why before you believe it.
+
+## 2026-12-01 — M2: a late event makes the package look stuck
+- **What:** in `data/m02/run_a`, `PKG-000101` v4 `OUT_FOR_DELIVERY` arrived at position 82, but v5 `DELIVERED` was held until position 564.
+- **Impact (preview):** a naive "latest arrival wins" status would say *out for delivery* for about 480 arrivals, and the delivery would be counted in the wrong hour. M8 and M9 must handle this.
+
+## 2026-12-01 — M3: backpressure metric read 0 while the producer was blocked
+- **What:** `test_backpressure_bounds_the_queue` failed. `producer_blocked_s == 0.0` even though the queue was full.
+- **Why:** blocked time was only added when `put(timeout=0.1)` gave up. Waits shorter than 0.1 s, which were all of them here, were never counted.
+- **Fix:** try `put_nowait()` first. If the queue is full, time the actual wait with `time.monotonic()`. Lesson: a metric that only counts at round-number boundaries hides exactly the small, frequent problems.
+
+## 2026-12-01 — M3: the sink had *more* event_ids than the outbox
+- **What:** the first version of `test_bounded_run_stops_and_delivers_everything` expected sink IDs == source IDs and failed because of extra IDs.
+- **Why:** the extras are **conflict** deliveries: new `event_id`, existing `(package_id, entity_version)`, valid shape. They pass validation.
+- **Lesson:** "no event lost" means sink ⊇ source, not sink == source. Dedupe by `event_id` (M6) won't remove conflicts; the M8 projection must. The test now states both facts.
+
+## 2026-12-01 — M3: every run re-reads the whole outbox (open until M6)
+- **What:** the demo's watch run read seq 1..2100 even though runs 1 and 2 had already read 1..2000.
+- **Why:** `last_outbox_seq` lives only in memory. A restart is the same as starting from zero, so everything is delivered again.
+- **Planned fix:** persisted checkpoints (M6), plus a safe ordering of "Iceberg commit vs checkpoint save" (M7).
+
+## 2026-12-01 — M4: day-partitioned append refused: `pyiceberg_core needs to be installed`
+- **What:** the first prototype append to a `day(event_time)`-partitioned table failed inside the writer thread with `NotInstalledError`.
+- **Why:** in PyIceberg 0.12, computing transform partitions while writing uses the Rust package `pyiceberg-core`, an optional extra.
+- **Fix:** depend on `pyiceberg[...,pyiceberg-core]==0.12.0` (installed core 0.10.1). Found in a scratch prototype *before* writing the module, which is the cheap place to find it.
+
+## 2026-12-01 — M4: DuckDB 2.0 broke two habits from older tutorials
+- **What 1:** `con.sql("…").fetchone()` raised `Relations no longer have fetchone()`.
+- **What 2:** `con.execute("…").fetchone()` worked, but the *next* query raised `ResourceInUseException: connection has an unfinished result`.
+- **Why:** DuckDB 2.0 made relations lazy (each call re-runs the query) and requires a result to be read to the end before the connection is reused.
+- **Fix:** `con.execute(q).fetchall()`, or `con.sql(q)` just for display. **Side lesson:** my first rerun piped output through `grep`, which hid the traceback and made it look like the program stopped silently. When something "dies without a trace", capture stderr to its own file.
+
+## 2026-12-01 — M4: a crash mid-commit leaves orphan Parquet files (expected, open until M11)
+- **What:** making `commit_table` fail on purpose left 26 Parquet files on disk, while only 24 are referenced (`inspect.files()`).
+- **Impact:** no wrong answers, because readers follow the snapshot, not the folder. It does waste disk.
+- **Plan:** orphan-file cleanup in M11 (delete unreferenced files older than a safety margin, never newer ones, because those could belong to a commit still in progress).

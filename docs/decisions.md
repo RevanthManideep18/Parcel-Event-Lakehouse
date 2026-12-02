@@ -1,0 +1,64 @@
+# Architecture decision records
+
+## ADR-001: Transactional outbox instead of dual writes (M1)
+**Context:** a status change must update `packages` *and* emit an event.
+**Decision:** write both inside one SQLite transaction (`BEGIN IMMEDIATE … COMMIT`). A separate relay publishes outbox rows later.
+**Consequences:** no lost or phantom events, as long as the DB commit is durable. Delivery downstream is **at-least-once**, so consumers must be idempotent (M6). Costs: an extra table, and events published with a delay.
+**Rejected:** writing state, then appending to a file or queue. A crash between the two steps loses the event.
+
+## ADR-002: `entity_version` assigned under the write lock (M1)
+**Decision:** read the current version and write version+1 inside a `BEGIN IMMEDIATE` transaction. `UNIQUE(package_id, entity_version)` in the outbox is a second safety net.
+**Why:** this gives a per-package total order that doesn't depend on clocks. Projections (M8) sort by it, not by `event_time`.
+
+## ADR-003: Explicit transaction control in Python's `sqlite3` (M1)
+**Decision:** `sqlite3.connect(..., autocommit=True)` (Python ≥ 3.12) plus explicit `BEGIN IMMEDIATE / COMMIT / ROLLBACK`.
+**Why:** the legacy default opens transactions implicitly, which hides where a transaction starts. `journal_mode=WAL` lets readers (the relay) proceed while the app writes. `synchronous=FULL` means a commit has been fsynced before it returns.
+**Note:** SQLite's *WAL journal* is an internal storage detail. We do **not** read it for change data capture.
+**Caveat (M2):** on macOS, `fsync` doesn't force the drive's write cache. SQLite's `PRAGMA fullfsync=ON` uses `F_FULLFSYNC` for real power-loss safety, at a large speed cost. We leave it off for the learning loop and will measure both in M12.
+
+## ADR-004: SQLite and Iceberg are never assumed to share a transaction (planned, M7)
+**Decision:** each batch gets a durable `batch_id` that is stored in the Iceberg snapshot summary (`append(..., snapshot_properties=...)`) before the checkpoint is written. Recovery checks Iceberg for that evidence.
+
+## ADR-005: Source stays clean; chaos is injected in a separate delivery layer (M2)
+**Decision:** `generator.py` writes realistic journeys and corrections through `record_status_change` / `record_correction`. `chaos.py` adds duplicates, lateness, reordering, corruption and conflicts *between the outbox and the consumer*. Each delivery carries a ground-truth label that tests can read and the consumer never sees.
+**Why:** the M1 invariants (one event per version, contiguous versions) still hold at the source, so later we can say exactly *which* layer caused a problem. Malformed and conflicting deliveries are **extra** messages, so the true event is always delivered as well, and tests can compare output against ground truth.
+**Trade-off:** in real life the source itself can be dirty (partner feeds, scanners). Our quarantine (M5) handles bad input whatever its origin.
+
+## ADR-006: Corrections are new versions, not updates in place (M2)
+**Decision:** `PACKAGE_STATUS_CORRECTED` gets `entity_version = n+1` and carries `corrects_version` and `effective_time`.
+**Why:** history is append-only (fits Iceberg well), version order stays a strict +1, and replays reproduce the same result. The cost is that metrics must interpret corrections and recompute old windows (M9).
+
+## ADR-007: Determinism through seeded RNGs and seeded event IDs (M2)
+**Decision:** one `random.Random(seed)` per component. Event IDs are drawn from it with `uuid.UUID(int=rng.getrandbits(128), version=4)`. Wall-clock columns (`created_at`, `updated_at`) are kept out of the contract.
+**Why:** a failing test or a recovery bug can be replayed exactly. We check this with the SHA-256 of `deliveries.jsonl` across two runs.
+
+## ADR-008: Two threads, a bounded queue, and size-or-time micro-batches (M3)
+**Decision:** a producer thread pages through the outbox (`page_size` rows per query) and runs the chaos layer. It puts raw strings on `queue.Queue(maxsize)`. A consumer thread builds batches and flushes when the batch reaches `batch_size` **or** its oldest item has waited `batch_max_wait_s`, whichever comes first.
+**Why:**
+- *Size* limits memory and keeps sink writes large and efficient.
+- *Time* stops a quiet stream from holding a half-full batch forever.
+- A full queue blocks `put()`, and that blocking **is** the backpressure: a slow sink automatically slows the reader, so memory never grows.
+- Total memory is roughly `page_size + max_in_flight + queue_maxsize + batch_size` deliveries, all bounded by config. A `maxsize` of 0 is rejected, because in Python that means *unlimited*.
+
+**Threads, not processes:** the work is mostly waiting on SQLite and disk, and a thread releases the GIL while it waits. The SQLite connection is created *inside* the producer thread, because a `sqlite3` connection should stay in one thread.
+**Stopping:** `stop()` is graceful (read no new rows, flush what's in flight). An error sets `abort` (both threads exit within about 0.1 s). `put`/`get` always use timeouts, so neither thread can block forever on a partner that has died.
+**ingestion_time:** one stamp per micro-batch, set by the consumer. That is cheaper, and it's honest, because the whole batch becomes visible together.
+
+## ADR-009: The raw Iceberg table (M4)
+**Decision:** `parcel.raw_events`, Iceberg format v2, a persistent `SqlCatalog` in `catalog.db`, and a warehouse on the local disk.
+- **Columns:** the 8 contract fields plus `batch_id`, all required. `payload` is stored as canonical JSON **text**.
+- **Partitioning:** hidden partitioning by `day(event_time)`.
+- **Commits:** one commit per non-empty micro-batch. `batch_id` goes in every row *and* in the snapshot summary (`snapshot_properties`).
+- **Disk:** `write.metadata.delete-after-commit.enabled=true` with `previous-versions-max=10` keeps metadata files bounded.
+
+**Why:**
+- *Raw = what we received.* The raw table keeps duplicates and conflicts on purpose; cleaning up is the job of later layers (M6, M8). Payload as text means a payload change never forces a change to the raw table's schema.
+- *Day partitions* match how metrics are asked for ("deliveries per day"). A query filtering on `event_time` skips whole days.
+- The `batch_id` copy in the snapshot is the **commit evidence** that M7's recovery will look for.
+
+**Trade-offs:**
+- Late events write into *old* partitions.
+- One commit per batch, across 4 days, gives about 2 files per commit: 24 files for 2,128 rows. This is the small-files problem, handled by compaction in M11.
+- Payload-as-text means DuckDB must parse JSON in projections.
+
+**Dependency:** writing to a partitioned table with a transform needs `pyiceberg-core` (Rust bindings) in PyIceberg 0.12. A `universal2` abi3 wheel exists for macOS arm64 and Python 3.14.

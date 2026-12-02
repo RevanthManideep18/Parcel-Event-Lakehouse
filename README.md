@@ -1,0 +1,147 @@
+# Parcel Event Lakehouse
+
+An **outbox-based, single-machine micro-batch system** for parcel events, built as a learning project.
+It keeps **current package status** and **reliable delivery metrics** correct even when events arrive
+duplicated, late, out of order, malformed, or revised.
+
+What it is **not**: WAL-based CDC, a Kafka replacement, or proof of distributed exactly-once delivery.
+Every guarantee we claim is listed in [Guarantees](#guarantees-and-assumptions) and backed by a test.
+
+## Stack (verified 2026-12-01 against PyPI and installed APIs)
+
+| Component | Version | Role |
+|---|---|---|
+| Python | 3.14.6 | language |
+| SQLite (stdlib `sqlite3`) | 3.53.3 | operational DB + outbox + checkpoints |
+| PyIceberg `[sql-sqlite,pyarrow,duckdb,pyiceberg-core]` | 0.12.0 (+ pyiceberg-core 0.10.1) | Iceberg tables with a local SQLite catalog; `pyiceberg-core` is required to write day-partitioned tables |
+| PyArrow | 26.0.1 | in-memory columnar batches, Parquet |
+| DuckDB | 2.0.1 | projections and metrics |
+| pytest | 9.2.0 | tests |
+
+No Docker, Kafka, Spark, cloud, credentials, or always-running services. Everything lives under `data/`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph OP["Operational side (SQLite: data/op.db)"]
+        APP["Parcel app<br/>record_status_change()"] -->|"ONE transaction"| PK[(packages)]
+        APP -->|"same transaction"| OB[(outbox)]
+    end
+    GEN["Seeded chaos generator<br/>dups / late / out-of-order /<br/>malformed / revised"] --> APP
+    OB -->|"bounded producer<br/>reads by outbox_seq"| Q[["bounded queue<br/>(backpressure)"]]
+    Q --> C["micro-batch consumer<br/>validate · dedupe · stamp ingestion_time"]
+    C -->|"bad events"| QU[(quarantine)]
+    C -->|"append + batch_id in<br/>snapshot properties"| ICE[("Iceberg raw_events<br/>catalog: data/catalog.db<br/>files: data/warehouse/")]
+    C -->|"after commit"| CK[(checkpoints<br/>SQLite)]
+    ICE --> DD["DuckDB projections<br/>current_status · delivery_metrics<br/>event-time windows"]
+    ICE -->|"replay from snapshot"| RP["replay target<br/>(compare vs incremental)"]
+    C -.-> OBS["logs + metrics"]
+```
+
+### Sequence: one event, end to end (target design)
+
+```mermaid
+sequenceDiagram
+    participant App as Parcel app
+    participant Op as SQLite op.db
+    participant Prod as Producer
+    participant Q as Bounded queue
+    participant Cons as Consumer
+    participant Ice as Iceberg (SQLite catalog)
+    participant Ck as Checkpoint (SQLite)
+
+    App->>Op: BEGIN IMMEDIATE
+    App->>Op: UPDATE packages (v=n)
+    App->>Op: INSERT outbox (v=n)
+    App->>Op: COMMIT  (both or neither)
+    Prod->>Op: SELECT outbox WHERE seq > checkpoint LIMIT k
+    Prod->>Q: put(batch)  (blocks when full = backpressure)
+    Cons->>Q: get(batch)
+    Cons->>Cons: validate, dedupe, assign batch_id
+    Cons->>Ice: append(rows, snapshot_properties={batch_id, max_seq})
+    Note over Cons,Ck: ⚡ crash window: Iceberg committed, checkpoint not yet
+    Cons->>Ck: save(max_seq, batch_id)
+    Note over Cons,Ice: On restart: look for batch_id in Iceberg snapshot<br/>history before re-appending (Milestone 7)
+```
+
+SQLite and Iceberg are **two separate systems with no shared transaction**. Milestone 7 is all about that ⚡ gap.
+
+## Learning milestones
+
+| # | Milestone | Main concepts | Status |
+|---|---|---|---|
+| 1 | **Transactional outbox in SQLite** | transactions, atomicity, dual-write problem, entity versions | ✅ |
+| 2 | **Event contract + seeded chaos generator** (≤10,000 events) | schema contracts, determinism, seeds, duplicates/late/out-of-order/malformed/revised | ✅ |
+| 3 | **Bounded producer → queue → micro-batch consumer** | batching, bounded queues, backpressure, auto-stop vs explicit `--watch` | ✅ |
+| 4 | **Raw events in a real Iceberg table** | catalog, metadata files, manifests, snapshots, commits vs a folder of Parquet | ✅ |
+| 5 | Validation, retry limits, quarantine | poison messages, transient vs permanent errors, dead-letter path | ⬜ |
+| 6 | Idempotent ingestion + persisted progress | at-least-once delivery, dedupe keys, checkpoints | ⬜ |
+| 7 | Crash between Iceberg commit and checkpoint | durable batch identity, commit evidence, recovery protocol | ⬜ |
+| 8 | DuckDB current-status projection | ordering by entity version, equal versions, conflicting payloads, determinism | ⬜ |
+| 9 | Event-time windows + late corrections | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ⬜ |
+| 10 | Schema evolution, time travel, replay | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ⬜ |
+| 11 | Observability + bounded resources | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ⬜ |
+| 12 | Hardening & delivery | crash-test matrix, benchmarks, runbook, demo script, the PostgreSQL/Debezium/Kafka version | ⬜ |
+
+## Run it
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest                        # all tests
+.venv/bin/python -m parcel_lakehouse.m01_demo   # M1: dual write vs outbox (stops by itself)
+.venv/bin/python -m parcel_lakehouse.m02_demo   # M2: generator -> chaos -> contract check, run twice
+.venv/bin/python -m parcel_lakehouse.m03_demo   # M3: bounded run, backpressure run, 3 s watch run
+.venv/bin/python -m parcel_lakehouse.m04_demo   # M4: pipeline -> Iceberg, inspect, time travel, crash mid-commit
+```
+
+## Guarantees and assumptions
+
+Each claim says which milestone adds it. A claim counts only once a test proves it.
+
+| Guarantee | Since | Test |
+|---|---|---|
+| A package state change and its outbox event commit together or not at all | M1 | `test_crash_before_commit_leaves_no_trace` |
+| Every committed state version has exactly one outbox event | M1 | `test_every_state_version_has_exactly_one_event`, `UNIQUE(package_id, entity_version)` |
+| One writer at a time, so entity versions are never reused or skipped | M1 | `test_second_writer_waits_for_write_lock` |
+| Same seeds give byte-identical outbox events and deliveries | M2 | `test_generator_is_deterministic`, `test_chaos_is_deterministic` |
+| Source events are capped at 10,000 per run | M2 | `test_generator_respects_bounds` |
+| Every valid outbox event is delivered at least once, even with chaos | M2 | `test_every_clean_event_is_delivered_at_least_once` |
+| The validator rejects bad input with a stable error code and never raises on it | M2 | `test_invalid_events_are_rejected_with_a_code` |
+| The chaos layer holds at most `max_in_flight` deliveries in memory | M2 | `test_chaos_memory_is_bounded` |
+| A bounded run always stops once the outbox is drained | M3 | `test_bounded_run_stops_and_delivers_everything` |
+| Watch mode runs only when asked for, and stops on `stop()` or `watch_seconds` | M3 | `test_watch_mode_sees_new_rows_and_stops_on_request`, `test_watch_seconds_ends_watch_mode` |
+| The queue never holds more than `queue_maxsize`; a full queue makes the producer wait | M3 | `test_backpressure_bounds_the_queue`, `test_unbounded_config_is_rejected` |
+| A micro-batch never exceeds `batch_size`, and a partial batch flushes after `batch_max_wait_s` | M3 | `test_batches_never_exceed_batch_size`, watch test |
+| A failure in either thread stops both; no hang, and the error is re-raised | M3 | `test_sink_failure_stops_both_threads_and_raises` |
+
+| A micro-batch becomes visible in Iceberg all at once or not at all | M4 | `test_crash_before_catalog_commit_leaves_table_unchanged` |
+| Each non-empty micro-batch is exactly one snapshot, with `batch_id` in its summary and in its rows | M4 | `test_pipeline_one_snapshot_per_nonempty_batch`, `test_batch_id_in_rows_matches_snapshot_property` |
+| Any earlier snapshot can be read (time travel) | M4 | `test_time_travel_reads_earlier_snapshot` |
+| The catalog survives a process restart | M4 | `test_catalog_persists_across_reopen` |
+| At most 11 `metadata.json` files are kept | M4 | `test_metadata_files_are_bounded` |
+
+**Not guaranteed yet (known gaps):**
+- Duplicates and conflicts land in the raw table (M6, M8).
+- Rejected events are counted but not kept (M5).
+- Progress lives in memory only, so a restart re-reads the whole outbox (M6).
+- A crash mid-commit leaves orphan Parquet files (cleaned up in M11).
+- Snapshots and manifests grow with every commit (snapshot expiry in M11).
+
+**Assumptions:** one machine, one SQLite file, and one consumer process at a time. Durability means "survives a process crash". On macOS, plain `fsync` doesn't flush the drive's cache, so surviving *power loss* would also need `PRAGMA fullfsync=ON` (measured in M12; see failure diary).
+
+## Where things live on disk (M4)
+```
+data/m04/lake/catalog.db                                   SQLite catalog: table -> current metadata file
+data/m04/lake/warehouse/parcel/raw_events/metadata/        *.metadata.json, snap-*.avro (manifest lists), *-m0.avro (manifests)
+data/m04/lake/warehouse/parcel/raw_events/data/event_day=YYYY-MM-DD/*.parquet
+```
+
+## Docs
+
+- [docs/event-contract.md](docs/event-contract.md): the event fields and what each one means
+- [docs/decisions.md](docs/decisions.md): architecture decision records
+- [docs/glossary.md](docs/glossary.md)
+- [docs/failure-diary.md](docs/failure-diary.md): things that broke and what we learned
+- [docs/resume-checklist.md](docs/resume-checklist.md): how to pick the project up after a break
+- [docs/learning-journal.md](docs/learning-journal.md): exercises, questions, and your answers

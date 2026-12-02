@@ -1,0 +1,56 @@
+# Glossary
+
+Grows with every milestone. (M#) = the milestone where the term is introduced.
+
+- **Transaction (M1):** a group of database changes treated as one unit. It ends with `COMMIT` (keep everything) or `ROLLBACK` (undo everything).
+- **Atomicity (M1):** the "A" in ACID. All of a transaction's changes happen, or none do. There is never a half-done state on disk.
+- **Durability (M1):** once `COMMIT` returns, the change survives a crash or power loss (needs `fsync`, which is what `synchronous=FULL` turns on).
+- **Dual write (M1):** writing the same fact to two places in two separate steps. A crash between the steps leaves them disagreeing.
+- **Transactional outbox (M1):** a table in the *same* DB as your business data. You insert the event there in the same transaction as the state change, and a separate process publishes it later.
+- **Outbox relay / producer (M1, M3):** the process that reads new outbox rows in order and passes them downstream.
+- **Entity version (M1):** a counter per package that goes up by 1 on every change. It gives a reliable order without trusting clocks.
+- **`BEGIN IMMEDIATE` (M1):** starts a SQLite transaction and takes the write lock right away. Other writers wait (or fail after `timeout`).
+- **Upsert (M1):** `INSERT … ON CONFLICT DO UPDATE`. Insert if the row is new, update it if it exists.
+- **WAL journal mode (M1):** SQLite writes changes to a `-wal` side file first, so readers aren't blocked by the writer. Not the same thing as WAL-based CDC.
+- **CDC, change data capture (M1, mention only):** reading a database's internal change log (e.g. Postgres WAL via Debezium) to stream its changes. We don't do this.
+- **At-least-once delivery (M1, mention only):** every event is delivered one or more times. Duplicates are possible, so the receiver must dedupe.
+- **`STRICT` table (M1):** a SQLite table that enforces column types instead of silently accepting anything.
+
+- **Event contract (M2):** the agreed shape and meaning of an event. Producer and consumer both depend on it, and the validator enforces it.
+- **Validation error code (M2):** a stable, countable reason why an event was rejected (e.g. `BAD:event_time`). Better than raising an exception, because bad data is expected.
+- **Seed / determinism (M2):** a random number generator started from the same seed produces the same sequence, so the same "random" test data every time.
+- **Ground truth (M2):** the real answer, known only because we made the data up (`deliveries.truth.jsonl`). Used to grade the pipeline, never as input to it.
+- **Duplicate (M2):** the same event (same `event_id`) delivered more than once.
+- **Out-of-order (M2):** for one package, a lower `entity_version` arrives after a higher one.
+- **Late event (M2):** an event that arrives long after its `event_time`, beyond the normal delay.
+- **Malformed event (M2):** input that breaks the contract: invalid JSON, a missing field, a wrong type, an unknown value.
+- **Conflict (M2):** two different events claiming the same `(package_id, entity_version)` with different payloads.
+- **Revision / correction (M2):** a new event saying an earlier fact was wrong. `effective_time` says when the corrected fact applied.
+- **Event time vs ingestion time (M2):** when it happened, vs when we received it. The gap between them is the event delay.
+- **Bounded buffer (M2):** a holding area with a fixed maximum size, so memory can't grow without limit.
+- **Canonical JSON (M2):** one agreed byte form (sorted keys, no spaces), so equal events compare and hash as equal.
+
+- **Producer / consumer (M3):** one side creates work, the other processes it. Joining them with a queue lets each run at its own pace.
+- **Bounded queue (M3):** a queue with a maximum size. `put()` waits when it's full.
+- **Backpressure (M3):** a slow downstream automatically slows the upstream, here by blocking `put()`, instead of letting a buffer grow until memory runs out.
+- **Micro-batch (M3):** processing small groups of events (here up to 200) rather than one at a time (streaming) or everything at once (batch). Fewer, larger writes, with seconds of delay.
+- **Size-or-time flush (M3):** close a batch when it's full *or* when it has waited long enough, whichever comes first.
+- **Bounded mode vs watch mode (M3):** bounded mode processes what exists now, then exits. Watch mode keeps polling for new rows, and only when asked (`watch=True`).
+- **Polling (M3):** repeatedly asking "anything new?" with a sleep in between. Simple, with a delay of up to one `poll_interval_s`. Kafka consumers also poll, just against a broker.
+- **Graceful stop vs abort (M3):** finish in-flight work and then exit, vs exit immediately because something failed.
+- **Sentinel (M3):** a special "end of data" marker put on the queue (`_END = object()`), which can never be mistaken for real data.
+- **Throughput (M3):** events processed per second.
+
+- **Table format (M4):** rules for describing a table *on top of* plain files: which files belong to it, its schema, its history. Iceberg is one; Delta Lake and Hudi are others.
+- **Catalog (M4):** the place that maps a table name to its **current metadata file**. Ours is a single row in SQLite (`iceberg_tables.metadata_location`).
+- **Metadata file (M4):** `NNNNN-<uuid>.metadata.json`. Holds the schema(s), partition spec(s), properties, the list of snapshots, and which snapshot is current.
+- **Snapshot (M4):** the complete state of the table at one moment. Each commit makes a new one, which points to its parent.
+- **Manifest list (M4):** `snap-*.avro`, one per snapshot. It lists the manifests that make up that snapshot.
+- **Manifest (M4):** `*-m0.avro`. It lists data files plus per-column stats (min/max, null counts), so readers can skip files.
+- **Data file (M4):** a Parquet file of rows. It is immutable: Iceberg never edits a data file, it only adds new ones or stops referencing old ones.
+- **Commit (M4):** write new data files and metadata files (invisible so far), then atomically swap the catalog pointer from the old metadata file to the new one. If someone else swapped first, the commit fails (optimistic concurrency).
+- **Time travel (M4):** reading an older snapshot: `table.scan(snapshot_id=...)`.
+- **Hidden partitioning (M4):** Iceberg computes the partition (here `day(event_time)`) from a column. Queries filter on `event_time`, never on a folder name.
+- **Orphan file (M4):** a data file written by a commit that never completed. It sits on disk, but no snapshot references it, so readers never see it.
+- **Small files problem (M4):** many tiny files make reads slow and metadata large. The fix is compaction: rewriting many small files into a few large ones.
+- **Raw / bronze layer (M4):** the first table, which stores events as received, duplicates included, so that everything later can be rebuilt from it.

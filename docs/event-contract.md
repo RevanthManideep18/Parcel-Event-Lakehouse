@@ -1,0 +1,43 @@
+# Event contract v1
+
+Every event, wherever it is stored (outbox row, queue message, Iceberg row), has these fields.
+
+| Field | Type | Set by | Meaning |
+|---|---|---|---|
+| `event_id` | string (UUID) | producer, at write time | Globally unique identity of this event. **The dedupe key.** Redelivering the same event keeps the same ID. |
+| `package_id` | string, e.g. `PKG-000042` | producer | The entity the event is about. Fictional IDs only. |
+| `entity_version` | int ≥ 1 | producer, inside the transaction | The package's state version after this change. Strictly +1 per change. Used to order events for one package. |
+| `event_time` | ISO-8601 UTC | producer | When it happened in the real world (the scan). May be earlier than when we hear about it. |
+| `ingestion_time` | ISO-8601 UTC | **consumer** | When the lakehouse received it. Not in the outbox, because the producer can't know it. |
+| `event_type` | string | producer | `PACKAGE_STATUS_CHANGED` or `PACKAGE_STATUS_CORRECTED` (M2) |
+| `schema_version` | int | producer | Version of the payload's shape. v1 = `1`. |
+| `payload` | JSON object | producer | depends on `event_type`, see below |
+
+**Status enum (v1):** `CREATED`, `PICKED_UP`, `IN_TRANSIT`, `OUT_FOR_DELIVERY`, `DELIVERED`, `EXCEPTION`.
+
+**Compatibility rules** (enforced from M10): you may add an optional field (backward compatible).
+Removing a field, renaming one, changing its type, or adding a required field is incompatible and gets rejected.
+
+## Payloads (schema_version 1)
+
+**PACKAGE_STATUS_CHANGED**: `{"status": <enum>, "location": <string|null>}`
+
+**PACKAGE_STATUS_CORRECTED** (a *revision*, M2):
+`{"status": <enum>, "location": <string|null>, "corrects_version": <int < entity_version>, "effective_time": <UTC ISO>, "reason": <string>}`
+
+A correction never overwrites history. It is a **new** entity version that points back at the version it fixes.
+- `event_time`: when the correction was made (late).
+- `effective_time`: when the corrected fact was actually true in the real world. Windowed metrics use this.
+
+## Canonical form and validation
+- On the wire, an event is one JSON object per line, keys sorted, no spaces (`Event.to_json`).
+- `contract.validate(raw)` returns `(Event, [])` or `(None, [codes])`. Codes: `NOT_JSON`, `NOT_OBJECT`, `MISSING:<f>`, `UNKNOWN_FIELD:<f>`, `BAD:<f>`, `UNSUPPORTED_SCHEMA_VERSION`.
+- Times must be ISO-8601 **with a UTC offset of zero**. A time without a timezone is rejected, because otherwise you can't tell which hour it means.
+- v1 is **strict**: unknown fields are rejected. Allowing optional new fields safely is the subject of M10.
+
+## Two different kinds of "same version" (important for M8)
+| Situation | event_id | (package_id, entity_version) | payload | Meaning |
+|---|---|---|---|---|
+| Duplicate | same | same | same | the transport delivered it twice; harmless, drop it |
+| Conflict | **different** | same | **different** | producer bug or split-brain; needs a policy |
+| Correction | different | **new version** | points back via `corrects_version` | a real business revision |

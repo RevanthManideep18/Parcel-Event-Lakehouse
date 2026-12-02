@@ -1,0 +1,73 @@
+# Learning journal
+
+## M1: Transactional outbox
+
+**Exercise:** add a `CANCELLED` status, and make `record_status_change` refuse any change to a package that is already `DELIVERED` (raise `ValueError`, write nothing). Add a test proving that no `packages` or `outbox` row changed.
+
+**Q1:** In `record_status_change`, the version is read with a `SELECT` and then written as version+1. If we used plain `BEGIN` (deferred) instead of `BEGIN IMMEDIATE`, what could go wrong when two processes update the same package at the same moment?
+
+**Q2:** The outbox makes our side atomic. Name one way the *same* event can still reach the lakehouse **twice**, and say which field lets the consumer notice.
+
+**Exercise:** skipped.
+
+**Your answer, Q1:** with deferred `BEGIN`, both processes can read the same version before either writes. When they try to become writers, one may get a busy/locked error (especially in WAL mode) because its snapshot is out of date. It must retry the *whole* transaction, including the `SELECT`. Otherwise it would keep using the old version.
+
+**Mentor notes:** correct, and you spotted the subtle part: retry the whole transaction, not just the failed statement. Extra details:
+- In WAL mode the error is `SQLITE_BUSY_SNAPSHOT`, and it comes back **immediately**. Waiting (the busy timeout) can't fix it, because the snapshot will never become current again.
+- In rollback-journal mode, both readers hold SHARED locks and both want to write. SQLite sees the deadlock and fails one of them straight away, again without waiting.
+- So SQLite won't silently lose an update. You get an error instead, and `UNIQUE(package_id, entity_version)` is a second safety net. In **PostgreSQL** under READ COMMITTED, the same code *would* silently write v2 twice (a lost update) unless you use `SELECT … FOR UPDATE`, a version check in the `UPDATE`, or SERIALIZABLE isolation.
+
+**Your answer, Q2:** the publisher sends the event successfully, then crashes before marking it as sent in the outbox. On restart it sends the event again. The consumer detects the duplicate using a stable event ID.
+
+**Mentor notes:** correct, and this is the core of at-least-once delivery. In our design the "sent" marker is a consumer checkpoint (the last `outbox_seq`) rather than a flag on the outbox row. The gap is the same, though: written to Iceberg, but the checkpoint not yet saved. That's M7. Two more duplicate sources: (1) a retry after a timeout, when the first attempt actually succeeded; (2) the chaos layer's network-style redelivery. One warning for M8: `event_id` dedupe catches *duplicates*, but a *conflict* has a **new** `event_id` with the same `(package_id, entity_version)`, so it would get through.
+
+## M2: Event contract + seeded chaos generator
+
+**Exercise:** add a sixth corruption to `chaos.CORRUPTIONS` called `naive_local_time`, which sets `event_time` to a timestamp without a timezone (e.g. `"2026-11-02T09:00:00"`). Check that the validator rejects it with `BAD:event_time`, and add the case to the parametrised test. Then run `m02_demo` twice and confirm the hashes still match each other (they will differ from today's hash; explain why).
+
+**Q1:** `PKG-000101`'s `DELIVERED` (v5) arrived about 480 positions after its `OUT_FOR_DELIVERY` (v4). Suppose the consumer keeps "current status" by simply overwriting with whatever arrives last. Describe one wrong answer the business would see, and say which contract field gives you a correct rule that doesn't depend on arrival order.
+
+**Q2:** A correction has `event_time = 2026-11-05 03:25` and `effective_time = 2026-11-03 05:25`. You publish a daily "packages delivered" metric. Which day's number should change when the correction arrives, and what does that mean for a number you already published for 3 November?
+
+**Exercise:** skipped.
+
+**Your answer, Q1:** a package could show an older status if an older event arrived after a newer one, e.g. `IN_TRANSIT` overwriting `DELIVERED`. Use the contract's `event_time` to order events, regardless of arrival order.
+
+**Mentor notes:** you described the failure correctly. (In the real `PKG-000101` trace it's the mirror image: `DELIVERED` arrived *late*, so the package shows `OUT_FOR_DELIVERY` for 482 arrivals. That's stale rather than going backwards, but the cause is the same.) **The field to order by is `entity_version`, not `event_time`.** Why:
+1. **Clocks lie.** `event_time` comes from a scanner's clock, which can be skewed, reset or in the wrong timezone. `entity_version` is assigned by the source of truth under the write lock (ADR-002), so it is strictly +1 per package.
+2. **Ties.** Two scans can share the same millisecond. Versions never tie for one package. If two events *do* share a version, that is a conflict you want to detect, not a tie to break quietly.
+3. **Corrections.** A correction's real-world time (`effective_time`) is *older* than the fact it corrects. Order by that and the correction loses to the mistake it was meant to fix. Its version is higher, so ordering by version applies it correctly.
+
+Rule of thumb: **`entity_version` decides state** (what is true now); **`event_time` / `effective_time` decide windows** (which hour or day a fact belongs to). M8 uses the first, M9 the second.
+
+**Your answer, Q2:** the 3 November delivered count should change, because that's the correction's `effective_time`. The published number has to be restated or backfilled. The correction arrived on 5 November but applies to 3 November.
+
+**Mentor notes:** fully correct. Concretely: 3 Nov DELIVERED goes down by 1 and EXCEPTION goes up by 1, and 5 Nov doesn't change. This is why a published number is only **provisional** until its window closes. M9 chooses the policy: inside the lateness allowance we recompute the window quietly; after it, we either publish a **versioned restatement** (keep the old number, record why it changed) or book an adjustment in the current period, like accounting does. The choice belongs to the business, but it has to be written down and tested.
+
+## M3: Bounded producer → queue → micro-batch consumer
+
+**Exercise:** run `m03_demo` with `consumer_delay_s` at 0.0, 0.01 and 0.05 (edit scenario 2), and write down `producer blocked`, `max queue depth`, wall time and peak memory for each. Then predict, before running it, what changes if you set `queue_maxsize=4096` in the slow scenario. Which numbers move, and does the total wall time improve?
+
+**Q1:** In the slow-consumer run the producer spent 1.44 of 1.56 seconds blocked. Why is that a *good* outcome rather than a problem? What would happen to memory if the queue had no limit, with an outbox of 10 million rows?
+
+**Q2:** The consumer flushes when a batch has 200 items *or* when its oldest item has waited 0.5 s. What goes wrong if you keep only the size rule, and what goes wrong if you keep only the time rule with a very small value such as 1 ms? Think about watch mode at 3 a.m. and about writing to Iceberg (M4), where every flush becomes a commit.
+
+**Exercise:** skipped.
+
+**Your answer, Q1:** the producer waited because the bounded queue was full, so backpressure slowed intake to match the consumer. That keeps memory predictable and avoids dropping work. The long wait also signals that the consumer is a bottleneck to investigate. Without a limit, 10 million outbox rows could pile up in memory and exhaust it.
+
+**Mentor notes:** correct, and "it's a signal to investigate" is a sharp, operator-minded addition: blocked time is the metric that tells you *which* stage to scale. The deeper point is **where the backlog lives**. With a bounded queue, unread work stays in the **outbox on disk**, where it is durable and survives a crash. With an unbounded queue it would sit in RAM, where it is lost on a crash and can exhaust memory. Rough numbers: 10M rows × about 250 bytes of JSON is about 2.5 GB of text, and Python string objects add about 50 bytes each on top. On an 8 GB Mac that means swapping, then the OOM killer. Backpressure doesn't remove the backlog; it moves it somewhere safe.
+
+**Your answer, Q2:** size only: in quiet watch mode the batch may never reach 200, so events sit unflushed for hours. Time only at 1 ms: frequent tiny flushes, possibly one per event, and each Iceberg commit adds overhead. Size gives efficient batches; a reasonable time limit keeps low-volume events moving.
+
+**Mentor notes:** fully correct. M4 makes the cost concrete. Each commit writes at least 1 Parquet file per touched day, 1 manifest, 1 manifest list and 1 metadata.json, then swaps the catalog pointer. Our 11 commits already produced 24 data files and 11 of each metadata kind. At 1 ms you'd create thousands of snapshots per run: slow reads, large metadata, and catalog contention once there are several writers. One more detail: the timer starts with the **oldest item in the batch**, not a fixed clock tick, so the *maximum* extra delay any event can see is `batch_max_wait_s`.
+
+## M4: Raw events in a real Iceberg table
+
+**Exercise:** open the newest `data/m04/lake/warehouse/parcel/raw_events/metadata/*.metadata.json` in your editor and find: `current-snapshot-id`, the `snapshots` array (how many entries?), and the `summary` of the last snapshot, including `pel.batch_id`. Then run the demo again and check which metadata file `catalog.db` points to now: `sqlite3 data/m04/lake/catalog.db "select metadata_location from iceberg_tables"`.
+
+**Q1:** In scenario 6 the crash left 2 Parquet files on disk, yet the table still showed 2,128 rows and the same snapshot. Explain *why* readers didn't see those files, and what single action makes a commit "happen".
+
+**Q2:** The raw table has 2,128 rows but only 2,018 distinct `event_id`s and 2,000 distinct `(package_id, entity_version)`. What do the gaps 2,128 → 2,018 and 2,018 → 2,000 each represent? Should the *raw* table remove them, or a later layer? Give one reason.
+
+**Your answers:** _(pending)_
