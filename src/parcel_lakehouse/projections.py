@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS proj_versions (
     content_sha        VARCHAR NOT NULL,     -- what "same fact" means: type + time + payload
     source_snapshot_id BIGINT  NOT NULL      -- lineage: which Iceberg snapshot brought it
 );
+-- M10: additive migration for projection files created before v2 existed
+ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS schema_version INTEGER;
+ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS weight_grams BIGINT;
 CREATE TABLE IF NOT EXISTS proj_progress (
     name               VARCHAR PRIMARY KEY,
     last_snapshot_id   BIGINT,
@@ -105,6 +108,7 @@ WITH per_pkg AS (
            count(*) FILTER (WHERE status = 'EXCEPTION'
                             AND event_type = 'PACKAGE_STATUS_CHANGED')             AS failed_attempts,
            bool_or(event_type = 'PACKAGE_STATUS_CORRECTED')                         AS corrected,
+           max(weight_grams)                                                        AS weight_grams,
            count(*)                                                                 AS clean_versions
     FROM clean_versions GROUP BY ALL
 ), conflicted AS (
@@ -118,6 +122,7 @@ SELECT s.package_id,
             THEN (epoch(s.status_since) - epoch(p.created_at)) / 3600.0 END       AS hours_to_deliver,
        coalesce(p.failed_attempts, 0)                                             AS failed_attempts,
        coalesce(p.corrected, false)                                               AS corrected,
+       p.weight_grams,
        s.history_complete AND c.package_id IS NULL                                AS history_clean
 FROM current_status s
 LEFT JOIN per_pkg p USING (package_id)
@@ -136,7 +141,9 @@ SELECT count(*)                                                              AS 
        round(quantile_cont(hours_to_deliver, 0.9), 2)                        AS p90_hours,
        round(count(*) FILTER (WHERE status = 'DELIVERED' AND failed_attempts = 0)
              / nullif(count(*) FILTER (WHERE status = 'DELIVERED'), 0), 4)  AS first_attempt_rate,
-       count(*) FILTER (WHERE NOT history_clean)                             AS packages_with_unclean_history
+       count(*) FILTER (WHERE NOT history_clean)                             AS packages_with_unclean_history,
+       count(weight_grams)                                                   AS packages_with_weight,
+       round(avg(weight_grams) FILTER (WHERE status = 'DELIVERED'), 1)       AS avg_weight_delivered_g
 FROM delivery_facts;
 """
 
@@ -150,8 +157,10 @@ SELECT event_id, package_id, entity_version, event_type, event_time,
        TRY_CAST(payload::JSON ->> 'corrects_version' AS BIGINT),
        TRY_CAST(payload::JSON ->> 'effective_time' AS TIMESTAMPTZ),
        md5(concat_ws('|', event_type, CAST(epoch_us(event_time) AS VARCHAR), payload)),
-       $snap
-FROM {src}
+       $snap,
+       schema_version,
+       TRY_CAST(payload::JSON ->> 'weight_grams' AS BIGINT)   -- from the payload: works for
+FROM {src}                                                    -- files written before AND after the column existed
 """
 
 
@@ -223,7 +232,11 @@ class Projector:
                     raise NeedsRebuild(f"snapshot {snap.snapshot_id} is a {op.value}")
                 files = self._added_files(snap)
                 if files:
-                    rel = f"read_parquet({files!r})"
+                    # union_by_name is a SAFETY NET, not load-bearing today: one snapshot's
+                    # files share a schema, and we read promoted values from the payload.
+                    # It matters once a projection selects a column that older files lack
+                    # (without it DuckDB uses the FIRST file's columns). M10 mutation check.
+                    rel = f"read_parquet({files!r}, union_by_name = true)"
                     stats["rows_read"] += self.con.execute(f"SELECT count(*) FROM {rel}").fetchall()[0][0]
                     self.con.execute(_INSERT.format(src=rel), {"snap": snap.snapshot_id})
                 stats["snapshots"] += 1
@@ -236,16 +249,17 @@ class Projector:
             raise
         return stats
 
-    def rebuild(self) -> dict:
-        """The reference path: throw everything away and recompute from the CURRENT snapshot."""
+    def rebuild(self, snapshot_id: int | None = None) -> dict:
+        """The reference path: throw everything away and recompute from the CURRENT snapshot,
+        or (M10, time travel) from any earlier snapshot: "what did we know back then?"."""
         t = self.table.refresh()
-        snap = t.current_snapshot()
+        snap = t.snapshot_by_id(snapshot_id) if snapshot_id else t.current_snapshot()
         self.con.execute("BEGIN")
         try:
             self.con.execute("DELETE FROM proj_versions")
             rows = 0
             if snap is not None:
-                arrow = t.scan().to_arrow()
+                arrow = t.scan(snapshot_id=snap.snapshot_id).to_arrow()
                 rows = arrow.num_rows
                 self.con.register("raw_snapshot", arrow)
                 self.con.execute(_INSERT.format(src="raw_snapshot"), {"snap": snap.snapshot_id})

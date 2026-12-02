@@ -106,3 +106,13 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Recomputation (M9):** computing a window's number again from all the facts, rather than patching it by adding or subtracting. Recomputation makes the published numbers converge to the truth.
 - **Convergence (M9):** after all data has arrived, the latest published numbers equal a single computation over everything, however the data trickled in.
 - **Offsetting errors (M9):** two mistakes in opposite directions that make a total look right. A per-item diff catches them; a single total hides them.
+
+- **Schema evolution (M10):** changing a schema while old data and old producers or consumers still exist.
+- **Backward / forward / full compatibility (M10):** *backward*: new readers can read old data. *Forward*: old readers can read new data. *Full*: both. Add-only optional fields give full compatibility.
+- **Rolling upgrade (M10):** producers move to the new version one by one, so v1 and v2 events flow at the same time.
+- **Schema registry (M10):** the list of accepted versions, plus a gate that refuses incompatible new ones (`ContractRegistry`). Confluent Schema Registry does this for Kafka.
+- **Field ID (M10):** Iceberg identifies a column by a permanent number, not its name. That's how Iceberg can rename safely, but only for readers that use field IDs.
+- **Promoted column (M10):** a value copied out of a JSON payload into its own typed column, so it gets column statistics and file pruning.
+- **Time travel (M10):** reading a table as of an earlier snapshot or timestamp, with that snapshot's schema.
+- **Replay / backfill (M10):** re-processing the whole history from the durable log.
+- **Blue/green (M10):** build the new version beside the old one, compare, then switch readers. The old one stays untouched until then.

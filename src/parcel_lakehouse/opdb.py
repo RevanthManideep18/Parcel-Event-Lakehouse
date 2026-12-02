@@ -112,14 +112,15 @@ def _build_event(package_id: str, version: int, new_status: str,
                  event_time: str, location: str | None,
                  event_id: str | None = None,
                  event_type: str = "PACKAGE_STATUS_CHANGED",
-                 extra_payload: dict | None = None) -> OutboxEvent:
+                 extra_payload: dict | None = None,
+                 schema_version: int = SCHEMA_VERSION) -> OutboxEvent:
     return OutboxEvent(
         event_id=event_id or str(uuid.uuid4()),
         package_id=package_id,
         entity_version=version,
         event_time=event_time,
         event_type=event_type,
-        schema_version=SCHEMA_VERSION,
+        schema_version=schema_version,
         payload={"status": new_status, "location": location, **(extra_payload or {})},
     )
 
@@ -164,6 +165,8 @@ def record_status_change(
     _event_type: str = "PACKAGE_STATUS_CHANGED",
     _extra_payload: dict | None = None,
     _expect_version: int | None = None,
+    schema_version: int = SCHEMA_VERSION,
+    weight_grams: int | None = None,
 ) -> OutboxEvent:
     """CORRECT: update state AND append the outbox event in ONE transaction.
 
@@ -180,7 +183,10 @@ def record_status_change(
             raise ValueError(f"{package_id} has no version {_expect_version} to correct")
         ev = _build_event(package_id, version, new_status,
                           event_time or utc_now_iso(), location,
-                          event_id, _event_type, _extra_payload)
+                          event_id, _event_type,
+                          {**(_extra_payload or {}),
+                           **({"weight_grams": weight_grams} if weight_grams is not None else {})},
+                          schema_version)
         _upsert_package(conn, ev, new_status)
         _insert_outbox(conn, ev)
         if crash_before_commit:
@@ -203,6 +209,7 @@ def record_correction(
     location: str | None = None,
     reason: str = "MIS_SCAN",
     event_id: str | None = None,
+    schema_version: int = SCHEMA_VERSION,
 ) -> OutboxEvent:
     """A REVISION: "the fact recorded at version N was wrong; it was really X".
 
@@ -218,7 +225,7 @@ def record_correction(
         _event_type="PACKAGE_STATUS_CORRECTED",
         _extra_payload={"corrects_version": corrects_version,
                         "effective_time": effective_time, "reason": reason},
-        _expect_version=corrects_version,
+        _expect_version=corrects_version, schema_version=schema_version,
     )
 
 

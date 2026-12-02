@@ -41,6 +41,9 @@ class GenConfig:
     # version) only when it arrives. Off by default so M2-M8 data is unchanged.
     p_late_delivery_report: float = 0.0
     late_report_hours: tuple[int, int] = (2, 30)
+    # M10: producers upgraded to contract v2 at this (fictional) time: events RECORDED
+    # from then on are schema_version 2, and CREATED events carry the optional weight.
+    v2_cutover: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -117,16 +120,23 @@ def generate(conn, cfg: GenConfig = GenConfig()) -> dict:
     planned.sort(key=lambda p: (p.recorded, p.package_id))
     planned = planned[: cfg.max_events]  # bounded; cut journeys become "in flight"
 
-    stats = {"events": 0, "corrections": 0, "skipped_corrections": 0}
+    stats = {"events": 0, "corrections": 0, "skipped_corrections": 0, "v2_events": 0}
+    wrng = random.Random(cfg.seed + 1)   # separate RNG: v2 fields never disturb the main stream
     for p in planned:
+        v2 = cfg.v2_cutover is not None and p.recorded >= cfg.v2_cutover
+        sv = 2 if v2 else 1
+        stats["v2_events"] += v2
         if p.correction_of is not None:
             opdb.record_correction(conn, p.package_id, p.correction_of, p.status,
                                    effective_time=_iso(p.effective_time),
-                                   event_time=_iso(p.event_time), event_id=p.event_id)
+                                   event_time=_iso(p.event_time), event_id=p.event_id,
+                                   schema_version=sv)
             stats["corrections"] += 1
         else:
+            weight = wrng.randint(50, 30_000) if v2 and p.status == "CREATED" else None
             opdb.record_status_change(conn, p.package_id, p.status,
                                       event_time=_iso(p.event_time),
-                                      location=p.location, event_id=p.event_id)
+                                      location=p.location, event_id=p.event_id,
+                                      schema_version=sv, weight_grams=weight)
         stats["events"] += 1
     return stats

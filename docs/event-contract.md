@@ -41,3 +41,15 @@ A correction never overwrites history. It is a **new** entity version that point
 | Duplicate | same | same | same | the transport delivered it twice; harmless, drop it |
 | Conflict | **different** | same | **different** | producer bug or split-brain; needs a policy |
 | Correction | different | **new version** | points back via `corrects_version` | a real business revision |
+
+## Contract versions (M10)
+| schema_version | Change | Status |
+|---|---|---|
+| 1 | initial | supported |
+| 2 | **adds optional** `payload.weight_grams` (int, 1..100000) to both event types | supported (producers since 11-03 12:00 in the demo data) |
+| 3+ | unknown | rejected as `UNSUPPORTED_SCHEMA_VERSION` → quarantine |
+
+- A v1 event carrying `weight_grams` is invalid (`UNKNOWN_FIELD:payload.weight_grams`): v1 never had it.
+- **Compatibility rule (add-only):** a new version may only add **optional** fields or new event types. Removing a field, changing its type, adding a required field, flipping optional↔required, or narrowing a range is rejected by `ContractRegistry.register()` (see `compatibility.py`).
+- The specs are **data** (`contract.PAYLOAD_SPECS`), so versions can be compared mechanically.
+- The raw table also has an optional `weight_grams` column (field ID 10), copied from the payload by the sink. The payload keeps the value too, and projections read it from there.

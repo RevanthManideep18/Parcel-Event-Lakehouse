@@ -80,7 +80,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 7 | **Crash between Iceberg commit and checkpoint** | durable batch identity, commit evidence, recovery protocol | ✅ |
 | 8 | **DuckDB current-status projection** | ordering by entity version, equal versions, conflicting payloads, determinism | ✅ |
 | 9 | **Event-time windows + late corrections** | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ✅ |
-| 10 | Schema evolution, time travel, replay | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ⬜ |
+| 10 | **Schema evolution, time travel, replay** | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ✅ |
 | 11 | Observability + bounded resources | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ⬜ |
 | 12 | Hardening & delivery | crash-test matrix, benchmarks, runbook, demo script, the PostgreSQL/Debezium/Kafka version | ⬜ |
 
@@ -98,6 +98,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m07_demo   # M7: crashes between Iceberg and SQLite, settled by evidence
 .venv/bin/python -m parcel_lakehouse.m08_demo   # M8: projections vs the system of record, determinism, incremental vs rebuild
 caffeinate -i .venv/bin/python -m parcel_lakehouse.m09_demo   # M9: daily windows published while data trickles in; restatements
+caffeinate -i .venv/bin/python -m parcel_lakehouse.m10_demo   # M10: v1->v2 upgrade, rejected changes, time travel, replay vs incremental
 ```
 
 ## Guarantees and assumptions
@@ -162,6 +163,12 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 | A day stays PROVISIONAL until watermark ≥ day end + allowance, then becomes FINAL; the watermark never moves backwards | M9 | `test_provisional_until_watermark_passes_end_plus_allowance`, `test_watermark_never_moves_backwards` |
 | Late data within the allowance updates provisional numbers; after close it appends a RESTATED version with the packages added/removed. Published versions are never edited | M9 | `test_late_within_allowance_updates_the_provisional_number_quietly`, `test_late_after_close_is_a_restatement_and_history_is_kept`, `test_correction_after_close_restates_and_removes_the_delivery` |
 | However data trickles in, the latest published numbers equal one computation over all the data | M9 | `test_sliced_publishing_converges_to_the_full_recompute` |
+
+| Contract v2 adds an optional field; v1 and v2 events flow together without quarantine; a v3 event is quarantined | M10 | `test_v2_with_and_without_the_optional_field_is_valid`, `test_mixed_v1_v2_stream_needs_no_quarantine`, `test_a_v3_event_from_a_too_new_producer_is_quarantined` |
+| Incompatible contract versions (remove, retype, new required, optional↔required, narrowed range) are refused with reasons | M10 | `test_incompatible_changes_are_rejected_with_reasons` |
+| The raw table only gains optional columns; type changes (Iceberg) and drops (our policy) are refused | M10 | `test_add_optional_column_is_idempotent_and_refuses_a_clash`, `test_iceberg_itself_rejects_a_type_change_and_our_policy_rejects_a_drop` |
+| Time travel reads an earlier snapshot with its own schema and reproduces the projection as it was then | M10 | `test_time_travel_reads_the_old_schema_and_old_answers` |
+| A replay of the outbox into a separate table equals the main line for every source event, without touching it | M10 | `test_replay_into_a_separate_target_matches_and_leaves_main_untouched`, `test_replay_again_is_a_no_op` |
 
 **Known, intended gap:** delivery counts are *understated* by unresolved conflicts, never overstated. In the demo, 239 delivered vs 243 in the source: exactly the 4 truly-delivered packages that are in `CONFLICT`.
 

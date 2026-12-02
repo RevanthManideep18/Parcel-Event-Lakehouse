@@ -170,3 +170,19 @@
 A larger allowance means fewer corrections but later final numbers. 12 h covers most late scans (2–30 h) while keeping a day final by the next afternoon. The right value is a business choice.
 
 **Not built:** materialised window state (the windows are recomputed from the projection on each publish, which is fine at ≤10k events); per-window watermarks for out-of-sync regions; notifying consumers of restatements.
+
+## ADR-015: Add-only schema evolution at both levels; replay into a separate target (M10)
+**Decision:**
+- **Contract:** versioned payload specs as data. `ContractRegistry` refuses any next version that isn't add-only (optional fields or new event types). Consumers accept every registered version; v1 and v2 coexist during a rolling producer upgrade.
+- **Raw table:** the only offered change is `add_optional_column` (idempotent). New attributes are also *promoted*: copied from the payload into a real column by the sink (`PROMOTED`). Projections read from the payload, so they behave the same before and after the column existed.
+- **Time travel:** `scan(snapshot_id=…)` reads with *that snapshot's* schema. `Projector.rebuild(snapshot_id)` reproduces a past projection.
+- **Replay:** `replay_into()` re-ingests the outbox from seq 0 into a **separate** table (`parcel_replay.raw_events`), with its own state and the latest schema. `compare_raw` compares meaning per source `event_id` (not delivery metadata); `compare_projections` fingerprints the views and lists differing packages. Nothing in the main line is touched.
+
+**Why:**
+- *Add-only* is the only rule under which every stored event, every replay and every running consumer keeps working, in both directions.
+- *Our readers, not the format, decide what's compatible.* Iceberg **accepts dropping or renaming a column** (it matches columns by field ID), but our incremental reader matches Parquet columns **by name** and our projections parse `payload`. So `check_table_change` refuses those. Iceberg itself refuses type changes and new required columns.
+- *Replay to a separate target* is how you verify a fix or a schema change safely (blue/green): compare first, switch readers second.
+
+**Measured (demo):** a replay of 2,000 events takes 0.22 s. It matches the main line for all 2,000 source events, invents 0 rows (main has 21 transport conflict copies), and **resolves all 5 CONFLICT packages** to the source's truth.
+
+**Not built:** switching readers to the replayed table (a catalog-level rename or a view); per-field defaults for new optional fields; rename support (would need readers that use Iceberg field IDs).

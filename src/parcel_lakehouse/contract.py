@@ -21,7 +21,29 @@ from parcel_lakehouse.opdb import VALID_STATUSES
 CONTRACT_FIELDS = ("event_id", "package_id", "entity_version", "event_time",
                    "event_type", "schema_version", "payload")
 EVENT_TYPES = frozenset({"PACKAGE_STATUS_CHANGED", "PACKAGE_STATUS_CORRECTED"})
-SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    """One payload field: which JSON types it may have, whether it must be present,
+    and (for ints) an allowed range. Data, not code, so versions can be compared."""
+    types: tuple[str, ...]
+    required: bool = True
+    min: int | None = None
+    max: int | None = None
+
+
+_BASE = {"status": FieldSpec(("status",)), "location": FieldSpec(("str", "null"))}
+_CORR = {"corrects_version": FieldSpec(("int",)), "effective_time": FieldSpec(("utc_ts",)),
+         "reason": FieldSpec(("str",))}
+# M10, v2: an OPTIONAL package weight. Producers may send it; v1 producers keep working.
+_V2 = {"weight_grams": FieldSpec(("int",), required=False, min=1, max=100_000)}
+
+PAYLOAD_SPECS: dict[int, dict[str, dict[str, FieldSpec]]] = {
+    1: {"PACKAGE_STATUS_CHANGED": _BASE, "PACKAGE_STATUS_CORRECTED": _BASE | _CORR},
+    2: {"PACKAGE_STATUS_CHANGED": _BASE | _V2, "PACKAGE_STATUS_CORRECTED": _BASE | _CORR | _V2},
+}
+SUPPORTED_SCHEMA_VERSIONS = frozenset(PAYLOAD_SPECS)
 PACKAGE_ID_RE = re.compile(r"^PKG-\d{6}$")
 INT64_MAX = 2**63 - 1   # Iceberg "long"; a bigger version would poison the sink (M5)
 
@@ -62,6 +84,15 @@ def _is_uuid(x) -> bool:
         return False
 
 
+_TYPE_CHECKS = {
+    "str": lambda v: isinstance(v, str),
+    "null": lambda v: v is None,
+    "int": lambda v: _is_int(v),
+    "utc_ts": lambda v: _is_utc_iso(v),
+    "status": lambda v: v in VALID_STATUSES,
+}
+
+
 def validate(raw: str | bytes | dict) -> tuple[Event | None, list[str]]:
     if isinstance(raw, (str, bytes)):
         try:
@@ -93,24 +124,28 @@ def validate(raw: str | bytes | dict) -> tuple[Event | None, list[str]]:
         errors.append("UNSUPPORTED_SCHEMA_VERSION")
 
     p = raw["payload"]
+    spec = PAYLOAD_SPECS.get(raw["schema_version"], {}).get(raw["event_type"]) \
+        if _is_int(raw["schema_version"]) else None
     if not isinstance(p, dict):
         errors.append("BAD:payload")
-    else:
-        if p.get("status") not in VALID_STATUSES:
-            errors.append("BAD:payload.status")
-        if "location" not in p or not (p["location"] is None or isinstance(p["location"], str)):
-            errors.append("BAD:payload.location")
-        allowed = {"status", "location"}
-        if raw["event_type"] == "PACKAGE_STATUS_CORRECTED":
-            allowed |= {"corrects_version", "effective_time", "reason"}
-            cv = p.get("corrects_version")
-            if not (_is_int(cv) and _is_int(raw["entity_version"]) and 1 <= cv < raw["entity_version"]):
+    elif spec is not None:                       # unknown version/type already reported above
+        for name, fs in spec.items():
+            if name not in p:
+                if fs.required:
+                    errors.append(f"BAD:payload.{name}")
+                continue
+            v = p[name]
+            ok = any(_TYPE_CHECKS[t](v) for t in fs.types)
+            if ok and _is_int(v) and ((fs.min is not None and v < fs.min) or
+                                      (fs.max is not None and v > fs.max)):
+                ok = False
+            if not ok:
+                errors.append(f"BAD:payload.{name}")
+        if "corrects_version" in spec and f"BAD:payload.corrects_version" not in errors:
+            cv = p.get("corrects_version")          # cross-field rule: must point backwards
+            if not (_is_int(raw["entity_version"]) and 1 <= cv < raw["entity_version"]):
                 errors.append("BAD:payload.corrects_version")
-            if not _is_utc_iso(p.get("effective_time")):
-                errors.append("BAD:payload.effective_time")
-            if not isinstance(p.get("reason"), str):
-                errors.append("BAD:payload.reason")
-        errors += [f"UNKNOWN_FIELD:payload.{k}" for k in sorted(set(p) - allowed)]
+        errors += [f"UNKNOWN_FIELD:payload.{k}" for k in sorted(set(p) - set(spec))]
 
     if errors:
         return None, errors

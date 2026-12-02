@@ -131,3 +131,17 @@ Real and simulated failures: what happened, why, and what changed.
 - **Why:** a day's first publication happens while the day is still in progress, so the metric measured *normal growth* of an open day, not revisions.
 - **Fix:** measure from the first FINAL version, and count package churn instead of count change. Result 12 / 6 / 0 packages (vs Δcount 4 / 2 / 0). Lesson: check a metric's denominator against what it is supposed to mean.
 - Also: DuckDB 2.0 rejects `x -> expr` lambdas ("Deprecated lambda arrow"); use `lambda x: expr`.
+
+## 2026-12-02 — M10: Iceberg happily dropped the `payload` column
+- **Prototype finding:** PyIceberg refused `string → long` and a new required column, but **accepted** `delete_column("payload")`. In Iceberg terms that's a compatible change.
+- **For us** it would break every projection (they parse `payload`) and make replays lossy. Our incremental reader also matches columns by name, so even a *rename* would read as NULL.
+- **Fix:** an add-only policy in our own code (`add_optional_column`, `check_table_change`). Lesson: "compatible" depends on what your readers rely on.
+
+## 2026-12-02 — M10: a mutation that survived (`union_by_name`)
+- Removing `union_by_name` from the incremental Parquet read failed **0** tests.
+- **Investigated:** DuckDB without it takes the *first* file's columns. That only breaks a query selecting a column that older files lack. We never do: each read covers one snapshot (one schema), and the weight is read from the payload.
+- **Decision:** keep it as a documented safety net and fix the code comment, which had overstated its role. A surviving mutation means either a test gap or code that isn't load-bearing; here it was the second.
+
+## 2026-12-02 — M10: two test/demo bugs found before they misled anyone
+- A test named temp databases with `id(cfg)`. Python reuses object IDs, so two runs wrote into the **same** file (`UNIQUE constraint failed`, flaky). Fixed with explicit names.
+- The demo printed "main table snapshot unchanged: True" by comparing main with the *replay* table, which is trivially true. Fixed to compare main's snapshot before and after the replay.

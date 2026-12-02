@@ -159,3 +159,29 @@ Measured after FINAL: count change 4 / 2 / 0 vs **package churn 12 / 6 / 0** (0 
 
 Side note: DuckDB 2.0 dropped the `x -> …` lambda syntax in favour of `lambda x: …`. That's the third DuckDB 2.0 change in this project.
 
+## M10: Schema evolution, time travel, replay
+
+**Exercise:** in Python, open the main table (`lakehouse.get_or_create_raw_table(lakehouse.open_catalog("data/m10/lake"))`) and print `table.schemas()` and `[ (s.snapshot_id, s.schema_id) for s in table.snapshots() ]`. Which snapshot was the first written with schema 1? Then propose your own contract v3 in `ContractRegistry.current().propose(...)` that *should* be accepted, and one that should be rejected for a reason not in the demo.
+
+**Q1:** Iceberg allowed dropping the `payload` column, but our policy refuses it. Explain the difference between "compatible for the table format" and "compatible for our readers", using one concrete reader in this project that would break.
+
+**Q2:** The replay resolved all 5 CONFLICT packages to the source's truth, while the main line still shows CONFLICT. Should we simply switch the business dashboards to the replayed table? Name one thing you'd check first, and one reason the main line might still be "more right" than a replay in a real company.
+
+**Exercise:** skipped.
+
+**Your answer, Q1:** "Iceberg allows it" means the format can record the change and keep its snapshots readable. It says nothing about whether downstream code can still find or interpret `payload`. A DuckDB/dbt staging model that selects `payload` would break. Our policy protects the reader contract, not just the table's structural validity.
+
+**Mentor notes:** the principle is exactly right: format validity ≠ reader compatibility. One correction: there's no dbt model in *this* project (that was Project 2), and the reader that would break isn't planned, it already exists. It's `projections.py`'s `_INSERT`, which runs `payload::JSON ->> 'status'` on every row (M8). Worth seeing *how* it would break, because the two read paths fail differently:
+- **Incremental path** (DuckDB reads Parquet files directly): old files still physically contain `payload`, so old snapshots keep working. It fails only on the first *new* file ("column payload not found"), so the break shows up later, mid-stream.
+- **Rebuild / time travel** (Iceberg scan with the *current* schema): `payload` is gone from the schema, so it fails at once, for all data, including history.
+The same change breaks the same data at different times depending on the path.
+
+**Your answer, Q2:** no, not until the replay is verified. First check that it used the same complete, committed source and the intended cutoff as the main line. And in a real company, the main line may contain an approved human decision or override that the replay's automated rules don't know about.
+
+**Mentor notes:** both points are strong. The cutoff check is exactly what the demo needed: the v3 event at seq 2001 was in both lines' range, which is why it showed up as "missing from both". Three more checks before switching:
+1. Quarantine contents match too (same rejects for the same reasons), not just the rows that were written.
+2. **Switching changes published numbers.** Every day that changes becomes a RESTATED version in the publication log (M9), and the business has to be told.
+3. Run both lines side by side for a while and compare continuously, not once.
+
+Your override point is the deepest one: **if a decision is not in the log, a replay can't reproduce it.** The design lesson is to record human decisions *as events* too, for example a `CONFLICT_RESOLVED` event in the source log, so that every replay applies them the same way. Today this project has no such event, so a replay could never be more right than the source, and a manual fix in the main line would be lost on replay. That's a real gap, worth noting for M12.
+

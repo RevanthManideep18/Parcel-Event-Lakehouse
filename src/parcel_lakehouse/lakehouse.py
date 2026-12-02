@@ -70,15 +70,16 @@ def open_catalog(root: str | Path) -> Catalog:
     )
 
 
-def get_or_create_raw_table(catalog: Catalog) -> Table:
+def get_or_create_raw_table(catalog: Catalog, name: str = RAW_TABLE) -> Table:
+    namespace = name.split(".")[0]
     try:
-        catalog.create_namespace(NAMESPACE)
+        catalog.create_namespace(namespace)
     except NamespaceAlreadyExistsError:
         pass
     try:
-        return catalog.load_table(RAW_TABLE)
+        return catalog.load_table(name)
     except NoSuchTableError:
-        return catalog.create_table(RAW_TABLE, schema=RAW_SCHEMA, partition_spec=RAW_SPEC,
+        return catalog.create_table(name, schema=RAW_SCHEMA, partition_spec=RAW_SPEC,
                                     properties=TABLE_PROPERTIES)
 
 
@@ -96,7 +97,24 @@ def to_arrow(events: list[dict], batch_id: str, table: Table) -> pa.Table:
         "payload": [json.dumps(e["payload"], sort_keys=True, separators=(",", ":")) for e in events],
         "batch_id": [batch_id] * len(events),
     }
+    # M10: columns added later (schema evolution) are filled from PROMOTED if we know how,
+    # else NULL. A REQUIRED column we can't fill is a bug: refuse rather than guess.
+    for f in table.schema().fields:
+        if f.name in cols:
+            continue
+        if f.name in PROMOTED:
+            cols[f.name] = [PROMOTED[f.name](e) for e in events]
+        elif not f.required:
+            cols[f.name] = [None] * len(events)
+        else:
+            raise ValueError(f"table has required column {f.name!r} the sink cannot fill")
     return pa.Table.from_pydict(cols, schema=table.schema().as_arrow())
+
+
+# Payload attributes "promoted" to real columns (M10): queryable with column statistics
+# and file pruning. The payload JSON keeps the value too: projections read the payload,
+# so they work the same before and after the column existed.
+PROMOTED = {"weight_grams": lambda e: e["payload"].get("weight_grams")}
 
 
 class IcebergSink:
@@ -143,6 +161,7 @@ class IcebergSink:
             self.skipped_empty += 1
             return
         batch_id = self.batch_id_for(batch_no, part)
+        self.table.refresh()          # pick up schema changes made by anyone else (M10)
         self.table.append(
             to_arrow(events, batch_id, self.table),
             snapshot_properties={"pel.batch_id": batch_id, "pel.rows": str(len(events))},
