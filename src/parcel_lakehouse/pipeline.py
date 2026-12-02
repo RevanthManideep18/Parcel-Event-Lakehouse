@@ -33,7 +33,14 @@ Progress + idempotency (M6, only when a StateStore is given):
   * after the sink write: ONE SQLite transaction records the new event_ids + checkpoint
   * a restart resumes after the checkpoint and continues the batch numbering
 
-Known gap, on purpose: sink commit and state transaction are two systems (M7).
+Crash between the sink commit and the state transaction (M7):
+  * before writing a non-empty batch: state.begin_batch() records a PENDING intent
+    (never-reused batch_id, planned rows, checkpoint-after) -- write-ahead
+  * sink commit stamps batch_id on every row (commit evidence)
+  * state.finish_batch(): seen_events + checkpoint + ledger COMMITTED, one SQLite txn
+  * on startup recovery.recover() settles any PENDING batch from the evidence
+  * retries ask the sink for evidence before re-attempting (no double commit), which
+    also makes CommitStateUnknownException decidable
 """
 
 from __future__ import annotations
@@ -52,6 +59,7 @@ from typing import Protocol
 from parcel_lakehouse import chaos, contract, opdb
 from parcel_lakehouse.quarantine import (CONTRACT, DUPLICATE_CONFLICT, SINK_REJECTED,
                                          MemoryQuarantine, QuarantineItem)
+from parcel_lakehouse.recovery import Resolution, recover
 from parcel_lakehouse.state import ProgressTracker, StateStore, content_sha
 from parcel_lakehouse.resilience import (CircuitOpen, PermanentSinkError, RetryPolicy,
                                          call_with_retry)
@@ -113,6 +121,7 @@ class Metrics:
     checkpoint_seq: int = 0
     checkpoints_saved: int = 0
     first_batch_no: int = 0
+    recovered: list = field(default_factory=list)
     batches: int = 0
     max_batch_len: int = 0
     max_queue_depth: int = 0
@@ -144,11 +153,12 @@ class Pipeline:
         self.state, self.consumer = state, consumer
         cp = state.load_checkpoint(consumer) if state else None
         start_seq = cp.last_outbox_seq if cp else 0
-        self._next_batch_no = (cp.last_batch_no if cp else 0) + 1
+        self._next_batch_no = state.next_batch_no(consumer) if state else 1
         self.metrics.last_outbox_seq = self.metrics.resumed_from_seq = start_seq
         self.metrics.checkpoint_seq = start_seq
         self.metrics.first_batch_no = self._next_batch_no
         self._tracker = ProgressTracker(start_seq)
+        self._base_chaos_seed = chaos_cfg.seed
         if start_seq:
             # The simulated transport draws "random" ids from a seeded RNG. Restarting it with
             # the SAME seed would hand out the same ids again for different events (id reuse,
@@ -164,6 +174,8 @@ class Pipeline:
     def run(self) -> Metrics:
         m = self.metrics
         m.started_at = time.monotonic()
+        if self.state:
+            self._recover_before_start()
         self._check_checkpoint_vs_source()
         threads = [threading.Thread(target=self._produce, name="producer"),
                    threading.Thread(target=self._consume, name="consumer")]
@@ -183,6 +195,21 @@ class Pipeline:
         if self._errors:
             raise self._errors[0]
         return m
+
+    def _recover_before_start(self) -> None:
+        """Settle PENDING batches from commit evidence, THEN load the (maybe moved) checkpoint."""
+        res: list[Resolution] = recover(self.state, self.sink, self.consumer)
+        self.metrics.recovered = res
+        if res:
+            cp = self.state.load_checkpoint(self.consumer)
+            m = self.metrics
+            m.last_outbox_seq = m.resumed_from_seq = m.checkpoint_seq = cp.last_outbox_seq
+            self._tracker = ProgressTracker(cp.last_outbox_seq)
+            self._next_batch_no = self.state.next_batch_no(self.consumer)
+            m.first_batch_no = self._next_batch_no
+            if cp.last_outbox_seq:
+                self.chaos_cfg = dataclasses.replace(
+                    self.chaos_cfg, seed=self._base_chaos_seed + 7919 * cp.last_outbox_seq)
 
     def _check_checkpoint_vs_source(self) -> None:
         """A checkpoint beyond the newest outbox row means op.db was replaced or reset.
@@ -353,6 +380,19 @@ class Pipeline:
         m.batches += 1
         m.max_batch_len = max(m.max_batch_len, len(envs))
         rows = [row for row, _ in to_write]
+
+        # 4) where the checkpoint may go once this batch is durably handled. If anything
+        #    below fails, the run aborts and this in-memory tracker is thrown away.
+        for env in envs:
+            self._tracker.done(env.outbox_seq)
+        watermark_after = self._tracker.watermark
+
+        # 5) write-ahead intent (M7): durable BEFORE the sink commit
+        intent = bool(self.state and rows)
+        if intent:
+            self.state.begin_batch(self.consumer, batch_no, self.sink.batch_id_for(batch_no),
+                                   watermark_after, [(r["event_id"], sha_by_id[r["event_id"]])
+                                                     for r in rows])
         budget = [max(1, int(len(rows) * cfg.max_reject_fraction))]  # poison rows allowed
         written = self._write_isolating_poison(batch_no, rows, "", valid_raw, budget)
         m.valid += len(written)
@@ -361,13 +401,15 @@ class Pipeline:
             raise opdb.SimulatedCrash(f"crash after sink commit of batch {batch_no}, "
                                       f"before the state transaction")
 
-        # 4) every delivery in this batch is now durably handled -> move the watermark
-        for env in envs:
-            self._tracker.done(env.outbox_seq)
-        m.checkpoint_seq = self._tracker.watermark
+        # 6) seen_events + checkpoint (+ ledger COMMITTED): one SQLite transaction
+        m.checkpoint_seq = watermark_after
+        done_rows = [(r["event_id"], sha_by_id[r["event_id"]]) for r in written]
+        if intent:
+            self.state.finish_batch(self.consumer, batch_no, watermark_after, done_rows,
+                                    note=f"{len(written)}/{len(rows)} written")
+        elif self.state:
+            self.state.record_batch(self.consumer, batch_no, watermark_after, done_rows)
         if self.state:
-            self.state.record_batch(self.consumer, batch_no, m.checkpoint_seq,
-                                    [(r["event_id"], sha_by_id[r["event_id"]]) for r in written])
             m.checkpoints_saved += 1
         self._next_batch_no += 1
         log.debug("batch %d: %d deliveries, %d written, checkpoint %d",
@@ -411,8 +453,13 @@ class Pipeline:
                         batch_no, part, attempt, exc, delay)
 
         try:
+            evidence = None
+            if hasattr(self.sink, "committed_event_ids"):
+                bid = self.sink.batch_id_for(batch_no, part)
+                evidence = lambda: bool(self.sink.committed_event_ids(bid, include_parts=False))  # noqa: E731
             call_with_retry(lambda: self.sink.write_batch(batch_no, rows, part=part), self.retry,
-                            rng=self._retry_rng, abort=self._abort, on_retry=on_retry)
+                            rng=self._retry_rng, abort=self._abort, on_retry=on_retry,
+                            already_committed=evidence)
             self.metrics.sink_commits_ok += 1
             return rows
         except PermanentSinkError as e:
@@ -441,15 +488,28 @@ class Pipeline:
 class ListSink:
     """In-memory sink for tests."""
 
-    def __init__(self):
+    def __init__(self, run_id: str = "list"):
+        self.run_id = run_id
         self.batches: list[tuple[int, list[dict]]] = []
+        self.by_batch_id: dict[str, list[str]] = {}
         self.lock = threading.Lock()
+
+    def batch_id_for(self, batch_no: int, part: str = "") -> str:
+        return f"{self.run_id}-b{batch_no:06d}{part}"
+
+    def committed_event_ids(self, batch_id: str, include_parts: bool = True) -> set[str]:
+        with self.lock:
+            return {eid for bid, ids in self.by_batch_id.items()
+                    if bid == batch_id or (include_parts and bid.startswith(batch_id + "."))
+                    for eid in ids}
 
     def write_batch(self, batch_no: int, events: list[dict], part: str = "") -> None:
         if not events:
             return
         with self.lock:
             self.batches.append((batch_no, list(events)))
+            self.by_batch_id.setdefault(self.batch_id_for(batch_no, part), []).extend(
+                e["event_id"] for e in events)
 
     @property
     def rows(self) -> list[dict]:

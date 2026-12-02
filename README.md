@@ -61,8 +61,8 @@ sequenceDiagram
     Cons->>Cons: validate, dedupe, assign batch_id
     Cons->>Ice: append(rows, snapshot_properties={batch_id, max_seq})
     Note over Cons,Ck: ⚡ crash window: Iceberg committed, checkpoint not yet
-    Cons->>Ck: save(max_seq, batch_id)
-    Note over Cons,Ice: On restart: look for batch_id in Iceberg snapshot<br/>history before re-appending (Milestone 7)
+    Cons->>Ck: finish_batch: seen_events + checkpoint + ledger COMMITTED (one SQLite txn)
+    Note over Cons,Ice: Before the append: begin_batch writes a PENDING intent (batch_id, planned rows).<br/>On restart: PENDING → ask Iceberg which rows carry that batch_id → COMMITTED / ABORTED / PARTIAL
 ```
 
 SQLite and Iceberg are **two separate systems with no shared transaction**. Milestone 7 is all about that ⚡ gap.
@@ -77,7 +77,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 4 | **Raw events in a real Iceberg table** | catalog, metadata files, manifests, snapshots, commits vs a folder of Parquet | ✅ |
 | 5 | **Validation, retry limits, quarantine** | poison messages, transient vs permanent errors, dead-letter path | ✅ |
 | 6 | **Idempotent ingestion + persisted progress** | at-least-once delivery, dedupe keys, checkpoints | ✅ |
-| 7 | Crash between Iceberg commit and checkpoint | durable batch identity, commit evidence, recovery protocol | ⬜ |
+| 7 | **Crash between Iceberg commit and checkpoint** | durable batch identity, commit evidence, recovery protocol | ✅ |
 | 8 | DuckDB current-status projection | ordering by entity version, equal versions, conflicting payloads, determinism | ⬜ |
 | 9 | Event-time windows + late corrections | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ⬜ |
 | 10 | Schema evolution, time travel, replay | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ⬜ |
@@ -94,7 +94,8 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m03_demo   # M3: bounded run, backpressure run, 3 s watch run
 .venv/bin/python -m parcel_lakehouse.m04_demo   # M4: pipeline -> Iceberg, inspect, time travel, crash mid-commit
 .venv/bin/python -m parcel_lakehouse.m05_demo   # M5: quarantine, retries, poison isolation, fail-closed stops
-.venv/bin/python -m parcel_lakehouse.m06_demo   # M6: crash, resume from checkpoint, no duplicates; the M7 gap
+.venv/bin/python -m parcel_lakehouse.m06_demo   # M6: crash, resume from checkpoint, no duplicates
+.venv/bin/python -m parcel_lakehouse.m07_demo   # M7: crashes between Iceberg and SQLite, settled by evidence
 ```
 
 ## Guarantees and assumptions
@@ -138,8 +139,17 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 | Seen event IDs and the checkpoint are recorded in one SQLite transaction | M6 | `test_record_batch_is_all_or_nothing` |
 | A checkpoint ahead of the outbox (source reset) is refused | M6 | `test_checkpoint_ahead_of_source_is_refused` |
 
+| A crash at any point between intent, Iceberg commit and state commit leaves exactly one copy of each event and loses none | M7 | `test_crash_matrix_exactly_one_copy_and_nothing_lost` (6 cases), `test_crash_between_sink_commit_and_state_commit_is_recovered_since_m7` |
+| `CommitStateUnknownException` is settled by commit evidence (landed → success, not landed → retry) | M7 | `test_commit_state_unknown_is_resolved_by_evidence` |
+| A retry never re-commits a batch that already landed | M7 | `test_error_after_a_successful_commit_is_not_retried_into_a_duplicate`, `test_without_evidence_the_same_error_would_duplicate` |
+| Batch IDs are never reused, even after an abort | M7 | `test_batch_numbers_are_never_reused_after_abort` |
+| Contradictory evidence stops recovery for a human; it never guesses | M7 | `test_stray_rows_under_a_batch_id_stop_recovery`, `test_pending_batch_with_an_evidence_blind_sink_is_refused` |
+
+The M7 tests were mutation-checked: switching recovery off fails 7 of them, and removing the evidence check before retries fails 3.
+
+**What this is not:** distributed exactly-once. These guarantees assume one consumer process per consumer name, one machine, and a sink whose evidence query reads its latest committed state. See the [recovery runbook](docs/recovery-runbook.md).
+
 **Not guaranteed yet (known gaps):**
-- A crash **after** the Iceberg commit but **before** the state transaction duplicates that batch on restart (M7). Pinned by `test_crash_between_sink_commit_and_state_commit_duplicates_until_m7`.
 - Conflicts (new `event_id`, existing package and version) land in the raw table (M8).
 - A crash mid-commit leaves orphan Parquet files (cleaned up in M11).
 - Snapshots and manifests grow with every commit (snapshot expiry in M11).
@@ -160,5 +170,6 @@ data/m06/state.db                                          pipeline state (SQLit
 - [docs/decisions.md](docs/decisions.md): architecture decision records
 - [docs/glossary.md](docs/glossary.md)
 - [docs/failure-diary.md](docs/failure-diary.md): things that broke and what we learned
+- [docs/recovery-runbook.md](docs/recovery-runbook.md): what to do when the pipeline stops or crashes
 - [docs/resume-checklist.md](docs/resume-checklist.md): how to pick the project up after a break
 - [docs/learning-journal.md](docs/learning-journal.md): exercises, questions, and your answers

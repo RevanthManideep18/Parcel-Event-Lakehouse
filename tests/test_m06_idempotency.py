@@ -156,18 +156,18 @@ def test_crash_before_sink_commit_then_restart_gives_exactly_one_copy(tmp_path, 
     assert {eid for _, eid in _outbox(db)} <= set(all_ids)   # and nothing lost
 
 
-def test_crash_between_sink_commit_and_state_commit_duplicates_until_m7(tmp_path, db):
-    """Documents the remaining gap: two systems, two commits, no shared transaction."""
+def test_crash_between_sink_commit_and_state_commit_is_recovered_since_m7(tmp_path, db):
+    """Was the M6 gap (50 duplicates). Since M7 the PENDING ledger entry + commit evidence
+    settle batch 4 on restart. The SAME sink object plays the durable table here."""
     st = StateStore(tmp_path / "state.db")
-    first = ListSink()
+    sink = ListSink()
     with pytest.raises(opdb.SimulatedCrash):
-        _run(db, first, st, chaos.ChaosConfig(p_duplicate=0, p_late=0, p_malformed=0, p_conflict=0),
+        _run(db, sink, st, chaos.ChaosConfig(p_duplicate=0, p_late=0, p_malformed=0, p_conflict=0),
              crash_after_sink_commit_batch=4)
-    second = ListSink()
-    _run(db, second, StateStore(tmp_path / "state.db"))
-    counts = collections.Counter(r["event_id"] for r in first.rows + second.rows)
-    twice = [eid for eid, n in counts.items() if n > 1]
-    assert len(twice) == 50          # exactly batch 4's rows: committed to the sink, unknown to state
+    m = _run(db, sink, StateStore(tmp_path / "state.db"))
+    counts = collections.Counter(r["event_id"] for r in sink.rows)
+    assert max(counts.values()) == 1
+    assert [(r.batch_id, r.status) for r in m.recovered] == [("list-b000004", "RECOVERED_COMMITTED")]
 
 
 def test_same_event_id_with_different_content_is_quarantined(tmp_path, db):
@@ -211,7 +211,7 @@ def test_iceberg_crash_and_resume_has_no_duplicate_event_ids(tmp_path, db):
     assert {eid for _, eid in _outbox(db)} <= set(ids)
     batch_ids = [s["batch_id"] for s in lakehouse.snapshot_rows(table)]
     assert len(batch_ids) == len(set(batch_ids))          # numbering continued after restart
-    assert any(b.endswith("b000006") for b in batch_ids)  # batch 6 retried by the 2nd run
+    assert not any(b.endswith("b000006") for b in batch_ids)  # aborted number never reused (M7)
 
 
 def test_restart_does_not_reuse_transport_ids(tmp_path, db):

@@ -92,3 +92,15 @@ Rule of thumb: **`entity_version` decides state** (what is true now); **`event_t
 
 **Your answers:** _(pending)_
 
+## M7: Crash between the Iceberg commit and the checkpoint
+
+**Exercise:** in `data/m07/after_commit`, compare the ledger and the table yourself:
+`sqlite3 data/m07/after_commit/state.db "SELECT batch_id, status, note FROM batch_ledger;"`, then in Python:
+`lakehouse.IcebergSink(table, run_id="raw_ingest").committed_event_ids("raw_ingest-b000004")`. Does the count match `planned_rows`? Then follow step 1 of `docs/recovery-runbook.md` as if you were on call.
+
+**Q1:** Recovery decides from *evidence in Iceberg* (rows tagged with a batch_id), not from the SQLite checkpoint. Why can't the checkpoint alone answer "did batch 4 land?", and why must batch IDs never be reused for the evidence to mean anything?
+
+**Q2:** The protocol assumes one consumer process per consumer name. Describe what could go wrong if two copies of the pipeline ran at the same time against the same `state.db` and table, and name one mechanism a distributed system uses to prevent it.
+
+**Your answers:** _(pending)_
+

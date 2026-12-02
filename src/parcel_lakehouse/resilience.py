@@ -70,8 +70,15 @@ class RetryPolicy:
 
 def call_with_retry(fn: Callable[[], None], policy: RetryPolicy, *,
                     rng: random.Random, abort: threading.Event | None = None,
-                    on_retry: Callable[[int, BaseException, float], None] | None = None) -> None:
+                    on_retry: Callable[[int, BaseException, float], None] | None = None,
+                    already_committed: Callable[[], bool] | None = None) -> None:
     """Run fn(). Retry TRANSIENT failures with capped exponential backoff + full jitter.
+
+    already_committed (M7): asks the sink for COMMIT EVIDENCE. If given:
+      * before every RE-try we ask first; if the previous attempt actually landed
+        (e.g. an error was raised after the commit), we stop: retrying would duplicate.
+      * CommitStateUnknownException becomes decidable: ask; landed -> success,
+        not landed -> safe to retry like a transient failure.
 
     Full jitter = sleep a random time in [0, min(max, base * 2^attempt)]. Without the
     randomness, many clients that failed together would all retry at the same instant.
@@ -79,6 +86,8 @@ def call_with_retry(fn: Callable[[], None], policy: RetryPolicy, *,
     attempt = 0
     while True:
         attempt += 1
+        if attempt > 1 and already_committed is not None and already_committed():
+            return                            # the earlier attempt landed after all
         try:
             fn()
             return
@@ -87,7 +96,10 @@ def call_with_retry(fn: Callable[[], None], policy: RetryPolicy, *,
             if kind == PERMANENT:
                 raise PermanentSinkError(f"{type(exc).__name__}: {exc}") from exc
             if kind == UNKNOWN:
-                raise
+                if not (isinstance(exc, CommitStateUnknownException) and already_committed):
+                    raise
+                if already_committed():
+                    return                    # resolved by evidence: it landed
             if attempt >= policy.max_attempts:
                 raise RetriesExhausted(
                     f"gave up after {attempt} attempts: {type(exc).__name__}: {exc}") from exc

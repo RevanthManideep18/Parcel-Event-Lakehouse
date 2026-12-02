@@ -75,3 +75,12 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Dedupe index (M6):** a store of IDs already processed (`seen_events`). It needs a retention policy in long-running systems.
 - **Content hash (M6):** a fingerprint (SHA-256) of the canonical event. Same ID with the same hash is a duplicate; same ID with a different hash is a conflict.
 - **Replay overlap (M6):** after a restart, the events between the checkpoint and the crash point are delivered again. Larger when the checkpoint lags.
+
+- **Write-ahead intent (M7):** durably record *what you are about to do* before doing it, so that after a crash you know what might be half-done. Databases do the same with their write-ahead log.
+- **Batch ledger (M7):** the table of intents and outcomes: `PENDING` → `COMMITTED` / `RECOVERED_COMMITTED` / `ABORTED` / `PARTIAL`.
+- **Durable batch identity (M7):** a batch ID that is unique forever (never reused), so "is batch X in the table?" has one correct answer.
+- **Commit evidence (M7):** facts in the *target* system proving a write happened, here rows tagged with the `batch_id`. Recovery reads the evidence instead of guessing.
+- **Recovery protocol (M7):** fixed rules that turn "crashed somewhere" into a definite state on restart.
+- **Two-phase commit, 2PC (M7, comparison):** a coordinator asks every system to *prepare*, then tells all of them to *commit*. Our ledger is like the coordinator's log, but Iceberg has no "prepare" step, so we use evidence afterwards instead.
+- **Mutation testing (M7):** deliberately break the code (here, switch recovery off) and check that the tests fail. If they still pass, they weren't testing that code.
+- **Fencing (M7, future):** stopping an old or zombie writer from committing after a new one took over, using a token or lease. It's needed once more than one consumer process can run.

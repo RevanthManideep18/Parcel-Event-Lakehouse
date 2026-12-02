@@ -104,3 +104,25 @@
 **Not solved here:** the Iceberg commit and the SQLite transaction are separate (ADR-004, M7).
 
 **Simulation note:** on resume the transport seed is derived from the resume position, because restarting with the same seed reused "random" IDs (see the failure diary).
+
+## ADR-012: Write-ahead batch intent + commit evidence instead of a shared transaction (M7)
+**Context:** Iceberg and SQLite can't commit together. A crash or an ambiguous error between the two commits must neither duplicate nor lose a batch.
+
+**Decision:**
+1. `begin_batch()` writes a durable **intent** before the Iceberg append: a `PENDING` ledger row, the planned `(event_id, sha)` rows, and `watermark_after`. Batch numbers come from `next_batch_no()` and are **never reused**.
+2. The append stamps `batch_id` (`{consumer}-b{NNNNNN}{part}`) on every row and in the snapshot summary.
+3. `finish_batch()` records seen IDs, moves the checkpoint and marks the ledger row `COMMITTED`, all in one SQLite transaction.
+4. On startup, `recover()` asks the sink for **commit evidence**: the event IDs stored under that `batch_id`, read from the row column so it still works after snapshot expiry. All → `RECOVERED_COMMITTED`; none → `ABORTED`; some → `PARTIAL`; unplanned rows → stop.
+5. Before every retry, and on `CommitStateUnknownException`, the retry loop asks the same question, so a commit that landed is never repeated.
+
+**Why:** this is the standard way to make a non-transactional pair of systems *recoverable*: a write-ahead log of intent (as in databases' WAL and two-phase commit's "prepare"), plus an idempotency key the downstream system stores (as in Kafka's transactional IDs and Flink's two-phase commit sinks). The decision moves from "hope both commits happen" to "look it up after the fact".
+
+**Assumptions** (tested where possible):
+- one consumer process per consumer name;
+- the sink's evidence query reads its latest committed state (`table.refresh()`);
+- `state.db` is not rolled back to an older copy;
+- batch IDs are unique per consumer and table.
+
+**Costs:** measured 0.20 s → 0.22 s for 2,000 events (one extra SQLite transaction per batch). An evidence scan runs only on retries and recovery; it is pruned by manifest min/max stats on the increasing `batch_id`.
+
+**Not covered:** two concurrent writers (that needs fencing or leases), and a `state.db` restored from backup (that needs reconciling the ledger against snapshot history, as the runbook describes).

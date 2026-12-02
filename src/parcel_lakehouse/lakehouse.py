@@ -104,7 +104,9 @@ class IcebergSink:
 
     batch_id is stored twice: in every row, and in the snapshot summary
     (snapshot_properties).  M7 uses the snapshot copy as commit evidence.
-    In M4 the batch_id is just run_id + batch number; M7 makes it durable.
+    M7: batch_id = f"{run_id}-b{batch_no:06d}{part}". With run_id = the consumer name and
+    batch numbers that are never reused (state.next_batch_no), it identifies one batch
+    forever, so "did batch X land?" has a definite answer: committed_event_ids().
     """
 
     def __init__(self, table: Table, run_id: str | None = None):
@@ -113,11 +115,34 @@ class IcebergSink:
         self.commits = 0
         self.skipped_empty = 0
 
+    def batch_id_for(self, batch_no: int, part: str = "") -> str:
+        return f"{self.run_id}-b{batch_no:06d}{part}"
+
+    def committed_event_ids(self, batch_id: str, include_parts: bool = True) -> set[str]:
+        """COMMIT EVIDENCE: which event_ids are in the table under this batch_id?
+        Reads the latest committed table state (refresh), so it also sees commits this
+        process doesn't know finished. Uses the batch_id COLUMN, not snapshot summaries,
+        so it still works after old snapshots are expired (M11). Manifest min/max stats on
+        batch_id let Iceberg skip most files: batch ids increase over time."""
+        from pyiceberg.expressions import EqualTo, Or, StartsWith
+        t = self.table.refresh()
+        if t.current_snapshot() is None:
+            return set()
+        f = EqualTo("batch_id", batch_id)
+        if include_parts:
+            f = Or(f, StartsWith("batch_id", batch_id + "."))
+        return set(t.scan(row_filter=f, selected_fields=("event_id",)).to_arrow()["event_id"].to_pylist())
+
+    def evidence_snapshots(self, batch_id: str) -> list[int]:
+        """Human-readable index for operators: snapshots whose summary names this batch."""
+        return [s.snapshot_id for s in self.table.refresh().snapshots()
+                if (s.summary.additional_properties.get("pel.batch_id") or "").split(".")[0] == batch_id]
+
     def write_batch(self, batch_no: int, events: list[dict], part: str = "") -> None:
         if not events:                # all rejected: an empty commit would only add metadata
             self.skipped_empty += 1
             return
-        batch_id = f"{self.run_id}-b{batch_no:06d}{part}"
+        batch_id = self.batch_id_for(batch_no, part)
         self.table.append(
             to_arrow(events, batch_id, self.table),
             snapshot_properties={"pel.batch_id": batch_id, "pel.rows": str(len(events))},

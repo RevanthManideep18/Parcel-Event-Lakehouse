@@ -87,3 +87,19 @@ Real and simulated failures: what happened, why, and what changed.
 ## 2026-12-02 — M6: crash between the Iceberg commit and the state commit duplicates a batch (open until M7)
 - **Evidence:** `data/m06/gap`. Batch 4 committed to Iceberg, then the process died before `record_batch()`. The restart re-delivered and rewrote it: 200 event_ids stored twice, and snapshot history shows `raw_ingest-b000004` **twice**.
 - **That duplicate batch_id is the clue for M7:** Iceberg already records which batches it committed.
+
+## 2026-12-02 — M7: the M6 gap is closed, and two old tests had to change
+- `test_crash_between_sink_commit_and_state_commit_duplicates_until_m7` asserted 50 duplicates. Since M7 it is `…_is_recovered_since_m7` and asserts **0**, plus a `RECOVERED_COMMITTED` resolution.
+- The test also had a modelling flaw: the restart used a **new** in-memory sink, which can't remember earlier commits. A real table persists, so the restart must reuse the same sink object.
+- `test_iceberg_crash_and_resume…` expected batch 6 to be rewritten under the same number. Since M7 an aborted number is **never reused**, so the rewrite is batch 7.
+
+## 2026-12-02 — M7: proving the tests can fail (mutation check)
+- All 16 M7 tests passed on the first run, which is exactly when to be suspicious.
+- With recovery switched off: **7 failed**. With retries blind to evidence: **3 failed**. The tests guard the protocol.
+
+## 2026-12-02 — M7: the cost of a retry without evidence, measured
+- An error raised *after* a successful commit (for example, the connection dropping just after the commit) made the retry commit batch 1 **again**: 183 event_ids stored twice, exactly batch 1's size. The dedupe index can't help, because it runs *before* the write.
+- With the evidence check: 0 duplicates. Lesson: retries need an idempotency key at the target, not only at the source.
+
+## 2026-12-02 — M7: another apparent hang = idle sleep on battery
+- The demo "ran" for more than 5 minutes. `pmset -g log` showed `Entering Sleep state due to 'Idle Sleep' … 593 secs`. Same cause as the M5 entry. Long background runs on battery need `caffeinate -i <command>`.

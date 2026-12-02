@@ -1,0 +1,50 @@
+# Recovery runbook
+
+For whoever is on call when the raw-ingest pipeline stopped or crashed. Everything lives under the run's data folder (`op.db`, `state.db`, `lake/`).
+
+## 0. Golden rules
+- **Never delete `state.db`** to "get it going again". The checkpoint, the dedupe index and the batch ledger all live there. Without them the next run rewrites everything, duplicating every row.
+- **Never edit Iceberg data files by hand.** Readers follow the catalog pointer, not the folder.
+- **Run one consumer process per consumer name.** Recovery assumes there is no second writer.
+
+## 1. Look before acting
+```bash
+sqlite3 state.db "SELECT * FROM checkpoints;"
+sqlite3 state.db "SELECT batch_id, status, planned_rows, watermark_after, note FROM batch_ledger ORDER BY batch_no DESC LIMIT 5;"
+sqlite3 state.db "SELECT reason, count(*) FROM quarantine GROUP BY 1;"
+```
+
+## 2. Read the stop reason (from the logs or `Metrics.stop_reason`)
+| Stop reason | Meaning | Action |
+|---|---|---|
+| `outbox drained (bounded mode)` | normal end | nothing |
+| `failed: RetriesExhausted` | the sink kept failing *transiently* (disk, locks) | fix the resource (disk space, locks), then rerun. Nothing was skipped. |
+| `circuit breaker: …rejected` | a large share of input breaks the contract | inspect the `CONTRACT` quarantine rows: upstream bug or schema change? Fix the source; don't raise the threshold to make it pass. |
+| `circuit breaker: sink rejected…` | systemic sink rejection | likely a table/schema problem or a code bug. Inspect the `SINK_REJECTED` rows. |
+| `failed: TypeError` / other unknown | a code bug | fix the code. No data was quarantined or skipped. |
+| crash or kill with no stop reason | process died | just rerun: step 3 runs automatically. |
+
+## 3. Automatic recovery on restart
+On start, the pipeline settles any `PENDING` batch from commit evidence (rows in Iceberg tagged with its `batch_id`):
+
+| Evidence | Ledger becomes | Checkpoint | You do |
+|---|---|---|---|
+| all planned rows found | `RECOVERED_COMMITTED` | moves to the batch's `watermark_after` | nothing |
+| no rows found | `ABORTED` | unchanged; rows are re-delivered | nothing |
+| some rows found | `PARTIAL` | unchanged; found rows are deduped on re-delivery | nothing |
+| rows found that were never planned | **stops with `RecoveryError`** | unchanged | step 4 |
+
+## 4. When recovery refuses (`RecoveryError`)
+This means two writers used the same consumer name, or a `batch_id` was reused, for example because `state.db` was swapped for an older copy.
+1. Stop all pipeline processes.
+2. Find the rows involved: `table.scan(row_filter="batch_id == '<id>'")`, and check `ingestion_time` and the snapshot history (`table.inspect.snapshots()`).
+3. Decide by hand which writer was legitimate. Remove the stray rows with an Iceberg delete (a new snapshot, so it can be audited), or mark the ledger row and document why.
+4. Record the incident in `docs/failure-diary.md`.
+
+## 5. "Checkpoint is ahead of the outbox"
+`op.db` was replaced or reset. Resuming would skip new rows that reuse old seq numbers. Restore the right `op.db`, or start a **new** consumer name together with a new raw table. Never edit the checkpoint down by hand without reconciling against Iceberg.
+
+## 6. Quarantine triage
+- `CONTRACT`: bad input from upstream. Fix it at the source; the fixed events will arrive as new outbox rows.
+- `SINK_REJECTED`: valid by contract but not storable. Usually a contract rule is missing; add it.
+- `DUPLICATE_CONFLICT`: the same `event_id` with different content. Treat it as a producer bug (ID reuse) and investigate the source.

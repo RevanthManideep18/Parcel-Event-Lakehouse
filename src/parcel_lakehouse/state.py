@@ -12,10 +12,21 @@ After each micro-batch the consumer records the new event_ids AND moves the chec
 in ONE SQLite transaction (record_batch).  So inside state.db, "seen" and "progress"
 always agree.
 
-What M6 does NOT solve (on purpose, see M7): the sink commit (Iceberg) and this SQLite
-transaction are two different systems.  A crash after the Iceberg commit but before
-record_batch() leaves rows in Iceberg that state.db has never heard of.  On restart they
-are re-delivered, not recognised as seen, and written again.
+M7 adds a batch LEDGER (write-ahead intent + commit evidence):
+
+    1. begin_batch()   SQLite txn: ledger row PENDING with a never-reused batch_id,
+                       the planned (event_id, sha) rows, and the checkpoint to use after.
+    2. sink commit     Iceberg append; every row carries batch_id (= commit evidence).
+    3. finish_batch()  SQLite txn: seen_events + checkpoint + ledger COMMITTED.
+
+    Crash between 1 and 3?  On restart the PENDING row says exactly which batch to look
+    for, and the sink answers "which of these rows did you commit?":
+        all     -> RECOVERED_COMMITTED: finish step 3 now (no rewrite, no duplicate)
+        none    -> ABORTED: nothing landed; rows are re-delivered and written normally
+        some    -> PARTIAL (a crash mid-bisection): remember those as seen; the rest
+                   are re-delivered; the checkpoint does not move
+SQLite and Iceberg never share a transaction; the ledger + evidence make the outcome
+decidable after the fact instead.
 """
 
 from __future__ import annotations
@@ -37,6 +48,28 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     updated_at      TEXT NOT NULL
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS batch_ledger (
+    consumer        TEXT NOT NULL,
+    batch_no        INTEGER NOT NULL,
+    batch_id        TEXT NOT NULL UNIQUE,     -- what the sink stamps on rows + snapshots
+    status          TEXT NOT NULL CHECK (status IN
+                        ('PENDING', 'COMMITTED', 'RECOVERED_COMMITTED', 'ABORTED', 'PARTIAL')),
+    planned_rows    INTEGER NOT NULL,
+    watermark_after INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    resolved_at     TEXT,
+    note            TEXT,
+    PRIMARY KEY (consumer, batch_no)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS batch_planned_rows (   -- only while a batch is PENDING
+    consumer    TEXT NOT NULL,
+    batch_no    INTEGER NOT NULL,
+    event_id    TEXT NOT NULL,
+    content_sha TEXT NOT NULL,
+    PRIMARY KEY (consumer, batch_no, event_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS seen_events (
     event_id     TEXT PRIMARY KEY,
     content_sha  TEXT NOT NULL,      -- detects "same id, different content"
@@ -49,6 +82,17 @@ CREATE TABLE IF NOT EXISTS seen_events (
 
 def content_sha(canonical_json: str) -> str:
     return hashlib.sha256(canonical_json.encode()).hexdigest()
+
+
+LEDGER_KEEP = 1_000   # resolved ledger rows kept per consumer (bounded disk)
+
+
+@dataclass(frozen=True)
+class PendingBatch:
+    batch_no: int
+    batch_id: str
+    watermark_after: int
+    planned: dict[str, str]          # event_id -> content_sha
 
 
 @dataclass(frozen=True)
@@ -76,6 +120,20 @@ class StateStore:
                                    " WHERE consumer = ?", (consumer,)).fetchone()
         return Checkpoint(r[0], r[1]) if r else Checkpoint()
 
+    @staticmethod
+    def _set_checkpoint(c, consumer: str, watermark: int, batch_no: int, now: str) -> None:
+        prev = c.execute("SELECT last_outbox_seq, last_batch_no FROM checkpoints WHERE consumer = ?",
+                         (consumer,)).fetchone()
+        if prev and watermark < prev[0]:
+            raise ValueError(f"checkpoint would move backwards: {prev[0]} -> {watermark}")
+        c.execute(
+            "INSERT INTO checkpoints (consumer, last_outbox_seq, last_batch_no, updated_at)"
+            " VALUES (?, ?, ?, ?) ON CONFLICT (consumer) DO UPDATE SET"
+            " last_outbox_seq = excluded.last_outbox_seq,"
+            " last_batch_no = max(last_batch_no, excluded.last_batch_no),"
+            " updated_at = excluded.updated_at",
+            (consumer, watermark, batch_no, now))
+
     def lookup(self, event_ids: list[str]) -> dict[str, str]:
         """event_id -> content_sha for the ids already seen. Chunked to respect SQLite limits."""
         out: dict[str, str] = {}
@@ -99,20 +157,103 @@ class StateStore:
                     "INSERT OR IGNORE INTO seen_events (event_id, content_sha, consumer, batch_no,"
                     " first_seen_at) VALUES (?, ?, ?, ?, ?)",
                     [(eid, sha, consumer, batch_no, now) for eid, sha in written])
-                prev = c.execute("SELECT last_outbox_seq FROM checkpoints WHERE consumer = ?",
-                                 (consumer,)).fetchone()
-                if prev and watermark < prev[0]:
-                    raise ValueError(f"checkpoint would move backwards: {prev[0]} -> {watermark}")
-                c.execute(
-                    "INSERT INTO checkpoints (consumer, last_outbox_seq, last_batch_no, updated_at)"
-                    " VALUES (?, ?, ?, ?) ON CONFLICT (consumer) DO UPDATE SET"
-                    " last_outbox_seq = excluded.last_outbox_seq,"
-                    " last_batch_no = excluded.last_batch_no, updated_at = excluded.updated_at",
-                    (consumer, watermark, batch_no, now))
+                self._set_checkpoint(c, consumer, watermark, batch_no, now)
                 c.execute("COMMIT")
             except BaseException:
                 c.execute("ROLLBACK")
                 raise
+
+    # ------------------------------------------------------------ M7: batch ledger
+    def next_batch_no(self, consumer: str) -> int:
+        """Batch numbers are NEVER reused, even for aborted batches: a reused batch_id
+        would make commit evidence ambiguous."""
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT max(n) FROM (SELECT last_batch_no AS n FROM checkpoints WHERE consumer = ?"
+                " UNION ALL SELECT max(batch_no) FROM batch_ledger WHERE consumer = ?)",
+                (consumer, consumer)).fetchone()
+        return (r[0] or 0) + 1
+
+    def begin_batch(self, consumer: str, batch_no: int, batch_id: str, watermark_after: int,
+                    planned: list[tuple[str, str]]) -> None:
+        """Write-ahead INTENT, durably, BEFORE the sink commit."""
+        now = utc_now_iso()
+        with self._lock:
+            c = self._conn
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                open_ = c.execute("SELECT batch_id FROM batch_ledger WHERE consumer = ? AND"
+                                  " status = 'PENDING'", (consumer,)).fetchone()
+                if open_:
+                    raise RuntimeError(f"batch {open_[0]} is still PENDING; run recovery first")
+                c.execute("INSERT INTO batch_ledger (consumer, batch_no, batch_id, status,"
+                          " planned_rows, watermark_after, created_at)"
+                          " VALUES (?, ?, ?, 'PENDING', ?, ?, ?)",
+                          (consumer, batch_no, batch_id, len(planned), watermark_after, now))
+                c.executemany("INSERT INTO batch_planned_rows VALUES (?, ?, ?, ?)",
+                              [(consumer, batch_no, eid, sha) for eid, sha in planned])
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+
+    def finish_batch(self, consumer: str, batch_no: int, watermark: int,
+                     written: list[tuple[str, str]], status: str = "COMMITTED",
+                     note: str | None = None) -> None:
+        """ONE txn: seen_events + checkpoint + ledger status. Used by the normal path AND
+        by recovery when the evidence shows the whole batch landed."""
+        self._resolve(consumer, batch_no, status, note, written, move_checkpoint_to=watermark)
+
+    def resolve_without_checkpoint(self, consumer: str, batch_no: int, status: str,
+                                   written: list[tuple[str, str]], note: str) -> None:
+        """ABORTED or PARTIAL: remember whatever did land, but do not move the checkpoint;
+        the rest of the batch will be re-delivered."""
+        self._resolve(consumer, batch_no, status, note, written, move_checkpoint_to=None)
+
+    def _resolve(self, consumer, batch_no, status, note, written, move_checkpoint_to):
+        now = utc_now_iso()
+        with self._lock:
+            c = self._conn
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.executemany(
+                    "INSERT OR IGNORE INTO seen_events (event_id, content_sha, consumer, batch_no,"
+                    " first_seen_at) VALUES (?, ?, ?, ?, ?)",
+                    [(eid, sha, consumer, batch_no, now) for eid, sha in written])
+                if move_checkpoint_to is not None:
+                    self._set_checkpoint(c, consumer, move_checkpoint_to, batch_no, now)
+                upd = c.execute("UPDATE batch_ledger SET status = ?, resolved_at = ?, note = ?"
+                                " WHERE consumer = ? AND batch_no = ? AND status = 'PENDING'",
+                                (status, now, note, consumer, batch_no))
+                if upd.rowcount != 1:
+                    raise RuntimeError(f"batch {batch_no} of {consumer} is not PENDING")
+                c.execute("DELETE FROM batch_planned_rows WHERE consumer = ? AND batch_no = ?",
+                          (consumer, batch_no))
+                c.execute("DELETE FROM batch_ledger WHERE consumer = ? AND status != 'PENDING'"
+                          " AND batch_no <= ?", (consumer, batch_no - LEDGER_KEEP))
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+
+    def pending_batches(self, consumer: str) -> list[PendingBatch]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT batch_no, batch_id, watermark_after FROM batch_ledger"
+                " WHERE consumer = ? AND status = 'PENDING' ORDER BY batch_no", (consumer,)).fetchall()
+            out = []
+            for r in rows:
+                planned = dict(self._conn.execute(
+                    "SELECT event_id, content_sha FROM batch_planned_rows"
+                    " WHERE consumer = ? AND batch_no = ?", (consumer, r[0])).fetchall())
+                out.append(PendingBatch(r[0], r[1], r[2], planned))
+        return out
+
+    def ledger(self, consumer: str) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT batch_no, batch_id, status, planned_rows, watermark_after, note"
+                " FROM batch_ledger WHERE consumer = ? ORDER BY batch_no", (consumer,)).fetchall()
 
     def seen_count(self) -> int:
         with self._lock:
