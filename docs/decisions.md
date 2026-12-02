@@ -126,3 +126,21 @@
 **Costs:** measured 0.20 s → 0.22 s for 2,000 events (one extra SQLite transaction per batch). An evidence scan runs only on retries and recovery; it is pruned by manifest min/max stats on the increasing `batch_id`.
 
 **Not covered:** two concurrent writers (that needs fencing or leases), and a `state.db` restored from backup (that needs reconciling the ledger against snapshot history, as the runbook describes).
+
+## ADR-013: Projections are version-ordered, conflict-honest and rebuildable (M8)
+**Decision:**
+- `proj_versions` (DuckDB) holds one row per `event_id`, with `content_sha = md5(event_type | event_time_us | payload)`.
+- Views derive `current_status` (highest `entity_version` per package), `version_conflicts` (same version, more than one `content_sha`), `clean_versions`, `delivery_facts` and `delivery_metrics`.
+- **Equal version, same content:** one fact. **Equal version, different content:** status becomes `CONFLICT` with `candidate_statuses`, and that version is left out of the facts (`history_clean = false`).
+- **Incremental:** apply snapshots after `last_snapshot_id` oldest-first, reading only data files each snapshot **added** (manifest entries). One DuckDB transaction per apply; idempotent through `INSERT OR IGNORE` on `event_id`. `REPLACE` snapshots (compaction) are skipped; a broken lineage or a delete/overwrite snapshot forces `rebuild()`.
+- `rebuild()` recomputes from the current snapshot and is the reference that the incremental path is tested against.
+
+**Why:**
+- *Version, not time:* see the M2 journal. Clocks skew and tie, and corrections carry old effective times.
+- *No invented tiebreak:* any rule (smallest `event_id`, latest arrival) would be deterministic but **arbitrary**. It would silently report a status that may be false. `CONFLICT` keeps the number honest and visible.
+- *Derived means disposable:* the projection file can be deleted at any time; the raw table plus `rebuild()` is the source.
+
+**Costs and trade-offs:**
+- Delivery metrics are understated by unresolved conflicts (demo: 243 → 239 delivered).
+- Possible resolution (not built): reconcile `CONFLICT` versions against the system of record (`op.db` outbox) or a human decision table.
+- The views recompute on read, which is fine at ≤10k events; larger data would materialise `current_status` incrementally.

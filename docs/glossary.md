@@ -84,3 +84,13 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Two-phase commit, 2PC (M7, comparison):** a coordinator asks every system to *prepare*, then tells all of them to *commit*. Our ledger is like the coordinator's log, but Iceberg has no "prepare" step, so we use evidence afterwards instead.
 - **Mutation testing (M7):** deliberately break the code (here, switch recovery off) and check that the tests fail. If they still pass, they weren't testing that code.
 - **Fencing (M7, future):** stopping an old or zombie writer from committing after a new one took over, using a token or lease. It's needed once more than one consumer process can run.
+
+- **Projection / read model (M8):** a table derived from the event history and shaped for one question ("what's the status now?"). It can always be rebuilt from the events.
+- **Last-writer-wins by version (M8):** the event with the highest `entity_version` decides the current state, whatever order events arrived in.
+- **Version conflict (M8):** two events claim the same `(package_id, entity_version)` with different content. Under our source's rules this can't legitimately happen, so it signals a producer or transport bug.
+- **Deterministic projection (M8):** the same set of events always produces the same output, byte for byte. Checked here with a fingerprint (md5 of the sorted rows).
+- **Incremental processing (M8):** process only what's new since last time (here, the data files added by new snapshots), instead of everything.
+- **Full rebuild / backfill (M8):** recompute everything from the source. Slower, but the reference for correctness.
+- **Snapshot lineage (M8):** the parent → child chain of snapshots. Incremental reading needs the last-applied snapshot to be an ancestor of the current one.
+- **System of record (M8):** the authoritative source (here `op.db`). The lakehouse is checked against it.
+- **Understated vs overstated metric (M8):** missing true cases vs counting false ones. We choose to understate, visibly, rather than overstate.

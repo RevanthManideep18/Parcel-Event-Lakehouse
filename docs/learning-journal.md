@@ -104,3 +104,28 @@ Rule of thumb: **`entity_version` decides state** (what is true now); **`event_t
 
 **Your answers:** _(pending)_
 
+## M8: DuckDB current-status projection
+
+**Exercise:** open the projection read-only: `.venv/bin/python -c "import duckdb; c=duckdb.connect('data/m08/projections.duckdb', read_only=True); print(c.sql('SELECT * FROM version_conflicts LIMIT 5'))"`. Pick one conflict, find both event_ids in the raw table, and decide which one is real by looking it up in `data/m08/op.db` (`SELECT * FROM outbox WHERE event_id = '...'`). How would you turn that manual lookup into an automatic resolution step, and what would it cost the design?
+
+**Q1:** `PKG-000066`'s latest version has two candidates, `CREATED` and `DELIVERED`. Why does the projection report `CONFLICT` instead of choosing `DELIVERED` (the later-looking status) or the smaller event_id? What would a business user lose and gain under each choice?
+
+**Q2:** The incremental projection reads only the files added by new snapshots. Why does a *delete* snapshot force a full rebuild, while a *compaction* (`REPLACE`) snapshot can safely be skipped?
+
+**Exercise:** skipped.
+
+**Your answer, Q1:** the data doesn't establish which candidate is authoritative. `DELIVERED` assumes the furthest-along status is right; the smaller event ID assumes IDs carry business priority. `CONFLICT` keeps the ambiguity visible and flags the record for review: users get an honest status but lose a clean one until it's resolved. Choosing `DELIVERED` is simple but can overstate deliveries. Choosing the smaller ID is repeatable but arbitrary.
+
+**Mentor notes:** excellent. You weighed all three options on the same two axes (what's gained, what's risked), and that is exactly how to argue a policy. Three details from this dataset:
+- **"Furthest along" is not even a safe rule in principle:** corrections go *backwards* (DELIVERED → EXCEPTION), so a rule that prefers progress would ignore every correction.
+- **Smaller event_id is a coin flip:** our IDs are random UUIDs, so the rule would be about 50% wrong on these packages, and wrong the same way every time, which makes it harder to notice.
+- **The fourth option you named as "review":** the authority exists. `op.db`'s outbox says `PKG-000066` is really DELIVERED, and the `CREATED` copy was the transport's fake. Reconciling against the system of record is the principled resolution; the cost is coupling the lakehouse to the operational DB (or exporting a "known good versions" feed).
+
+**Your answer, Q2:** a delete changes which business rows exist, and an append-only incremental process can't remove rows it already loaded, so a rebuild realigns it. A `REPLACE` (compaction) rewrites files but keeps the same logical rows, so there is nothing to apply.
+
+**Mentor notes:** correct. Two extensions:
+1. Deletes *can* be applied incrementally, with more machinery: copy-on-write deletes rewrite data files (you'd diff the removed vs added files of that snapshot to find the vanished `event_id`s), and merge-on-read deletes add *delete files* (position or equality deletes) that you'd read and apply. At our size a rebuild is cheaper to get right.
+2. Skipping `REPLACE` is safe *because Iceberg defines REPLACE as "no logical change"*, and it is doubly safe here: even if we did re-read the rewritten files, `INSERT OR IGNORE` on `event_id` would make it a no-op.
+
+(The last line of your pasted answer said the repository "covers raw CSV and Parquet landing" and doesn't implement these rules. That doesn't describe this project, where `projections.py` implements both, so I've left it out; it looks like it came from a different context.)
+

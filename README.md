@@ -78,7 +78,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 5 | **Validation, retry limits, quarantine** | poison messages, transient vs permanent errors, dead-letter path | ✅ |
 | 6 | **Idempotent ingestion + persisted progress** | at-least-once delivery, dedupe keys, checkpoints | ✅ |
 | 7 | **Crash between Iceberg commit and checkpoint** | durable batch identity, commit evidence, recovery protocol | ✅ |
-| 8 | DuckDB current-status projection | ordering by entity version, equal versions, conflicting payloads, determinism | ⬜ |
+| 8 | **DuckDB current-status projection** | ordering by entity version, equal versions, conflicting payloads, determinism | ✅ |
 | 9 | Event-time windows + late corrections | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ⬜ |
 | 10 | Schema evolution, time travel, replay | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ⬜ |
 | 11 | Observability + bounded resources | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ⬜ |
@@ -96,6 +96,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m05_demo   # M5: quarantine, retries, poison isolation, fail-closed stops
 .venv/bin/python -m parcel_lakehouse.m06_demo   # M6: crash, resume from checkpoint, no duplicates
 .venv/bin/python -m parcel_lakehouse.m07_demo   # M7: crashes between Iceberg and SQLite, settled by evidence
+.venv/bin/python -m parcel_lakehouse.m08_demo   # M8: projections vs the system of record, determinism, incremental vs rebuild
 ```
 
 ## Guarantees and assumptions
@@ -149,8 +150,16 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 
 **What this is not:** distributed exactly-once. These guarantees assume one consumer process per consumer name, one machine, and a sink whose evidence query reads its latest committed state. See the [recovery runbook](docs/recovery-runbook.md).
 
+| Current status is decided by `entity_version` alone, not by arrival order, batching or event time | M8 | `test_out_of_order_arrival_still_gives_highest_version`, `test_version_beats_event_time` |
+| Every non-conflicting package's status equals the operational DB's `packages` table | M8 | `test_current_status_matches_the_operational_database` |
+| A version with conflicting content becomes `CONFLICT` (true status among the candidates) and is left out of delivery facts | M8 | `test_equal_version_different_content_is_a_conflict`, `test_conflict_at_an_older_version_keeps_current_status_but_flags_history` |
+| The same events give byte-identical projections, whatever the arrival order, batching, duplicates or crash recovery | M8 | `test_same_events_any_arrival_order_any_batching_same_projection` |
+| Incremental projection (only newly added files) equals a full rebuild | M8 | `test_incremental_equals_rebuild_after_many_runs` |
+| A broken snapshot lineage or a non-append snapshot forces a rebuild instead of a wrong incremental | M8 | `test_broken_lineage_requires_rebuild`, `test_a_delete_snapshot_requires_rebuild` |
+
+**Known, intended gap:** delivery counts are *understated* by unresolved conflicts, never overstated. In the demo, 239 delivered vs 243 in the source: exactly the 4 truly-delivered packages that are in `CONFLICT`.
+
 **Not guaranteed yet (known gaps):**
-- Conflicts (new `event_id`, existing package and version) land in the raw table (M8).
 - A crash mid-commit leaves orphan Parquet files (cleaned up in M11).
 - Snapshots and manifests grow with every commit (snapshot expiry in M11).
 
@@ -161,7 +170,8 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 data/m04/lake/catalog.db                                   SQLite catalog: table -> current metadata file
 data/m04/lake/warehouse/parcel/raw_events/metadata/        *.metadata.json, snap-*.avro (manifest lists), *-m0.avro (manifests)
 data/m04/lake/warehouse/parcel/raw_events/data/event_day=YYYY-MM-DD/*.parquet
-data/m06/state.db                                          pipeline state (SQLite): quarantine, checkpoints, seen_events
+data/m06/state.db                                          pipeline state (SQLite): quarantine, checkpoints, seen_events, batch ledger
+data/m08/projections.duckdb                                derived projections (rebuildable from the raw table)
 ```
 
 ## Docs

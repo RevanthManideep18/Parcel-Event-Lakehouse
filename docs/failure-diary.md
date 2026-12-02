@@ -103,3 +103,15 @@ Real and simulated failures: what happened, why, and what changed.
 
 ## 2026-12-02 — M7: another apparent hang = idle sleep on battery
 - The demo "ran" for more than 5 minutes. `pmset -g log` showed `Entering Sleep state due to 'Idle Sleep' … 593 secs`. Same cause as the M5 entry. Long background runs on battery need `caffeinate -i <command>`.
+
+## 2026-12-02 — M8: the "order by event time" bug was caught by only one test
+- **Mutation check:** replacing "highest version" with "latest event_time" failed **1** of 14 tests (`test_version_beats_event_time`). Hiding conflicts failed 2, and dropping the payload from `content_sha` failed 4.
+- **Why so few:** the generator never produces clock skew; event time always rises with version. So the whole-pipeline tests can't tell the two rules apart.
+- **Action:** keep the targeted skew test. A note for M10/M12: add optional scanner clock skew to the generator so the integration tests also cover it.
+
+## 2026-12-02 — M8: the demo first read the warehouse folder directly
+- The first "out-of-order package" query used `read_parquet(lake/**/*.parquet)`, which would include **orphan files** from failed commits (M4), and failed anyway because raw Parquet has `payload`, not `status`.
+- **Fix:** read through the Iceberg snapshot (`table.scan().to_arrow()`). Rule: never treat a table format's folder as the table.
+
+## 2026-12-02 — M8: 239 delivered in the lakehouse vs 243 in the source
+- **Investigated, not a bug:** the 4 missing are exactly the CONFLICT packages whose true status is DELIVERED (`PKG-000058`, `-066`, `-116`, `-355`). Nothing is counted as delivered that wasn't. This is the documented cost of ADR-013.

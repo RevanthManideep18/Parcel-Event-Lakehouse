@@ -1,0 +1,271 @@
+"""Milestone 8: DuckDB projections over the raw Iceberg table.
+
+    raw_events (Iceberg, append-only)
+        │  incremental: read only the data files ADDED by snapshots we haven't applied
+        ▼
+    proj_versions   one row per event_id: (package, version, status, ...) + content_sha
+        │  views (recomputed on read, cheap at this size)
+        ├── version_conflicts   same (package, version) with DIFFERENT content
+        ├── current_status      the highest version per package (or CONFLICT)
+        ├── delivery_facts      per package: created, delivered, attempts, corrected ...
+        └── delivery_metrics    one row of KPIs
+
+ORDERING RULE: state is decided by entity_version only, never by arrival order,
+ingestion_time or batch. So the result is the same whatever order events arrived in,
+however they were batched, and however often they were redelivered.
+
+EQUAL VERSIONS:
+  * same content (a duplicate, or the same fact under another event_id) -> one fact
+  * different content -> a CONFLICT. We do not pick a winner by a made-up rule; the
+    package's status becomes 'CONFLICT' (with the candidate statuses) and conflicting
+    versions are left out of delivery facts until someone resolves them.
+
+The projection file is DERIVED data: deleting it and calling rebuild() reproduces it.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+from pyiceberg.table import Table
+from pyiceberg.table.snapshots import Operation
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS proj_versions (
+    event_id           VARCHAR PRIMARY KEY,
+    package_id         VARCHAR NOT NULL,
+    entity_version     BIGINT  NOT NULL,
+    event_type         VARCHAR NOT NULL,
+    event_time         TIMESTAMPTZ NOT NULL,
+    status             VARCHAR NOT NULL,
+    location           VARCHAR,
+    corrects_version   BIGINT,
+    effective_time     TIMESTAMPTZ,
+    content_sha        VARCHAR NOT NULL,     -- what "same fact" means: type + time + payload
+    source_snapshot_id BIGINT  NOT NULL      -- lineage: which Iceberg snapshot brought it
+);
+CREATE TABLE IF NOT EXISTS proj_progress (
+    name               VARCHAR PRIMARY KEY,
+    last_snapshot_id   BIGINT,
+    snapshots_applied  BIGINT NOT NULL,
+    files_read         BIGINT NOT NULL,
+    rows_read          BIGINT NOT NULL
+);
+"""
+
+VIEWS = """
+CREATE OR REPLACE VIEW version_candidates AS
+SELECT package_id, entity_version,
+       count(*)                                  AS n_events,
+       count(DISTINCT content_sha)               AS n_contents,
+       list(DISTINCT status ORDER BY status)     AS statuses,
+       list(event_id ORDER BY event_id)          AS event_ids
+FROM proj_versions GROUP BY ALL;
+
+CREATE OR REPLACE VIEW version_conflicts AS
+SELECT * FROM version_candidates WHERE n_contents > 1;
+
+-- one row per (package, version) whose content is unambiguous
+CREATE OR REPLACE VIEW clean_versions AS
+SELECT v.* EXCLUDE (rn) FROM (
+    SELECT p.*, row_number() OVER (PARTITION BY p.package_id, p.entity_version
+                                   ORDER BY p.event_id) AS rn
+    FROM proj_versions p
+    JOIN version_candidates c USING (package_id, entity_version)
+    WHERE c.n_contents = 1
+) v WHERE rn = 1;
+
+CREATE OR REPLACE VIEW current_status AS
+WITH latest AS (
+    SELECT package_id, max(entity_version) AS entity_version,
+           count(DISTINCT entity_version)  AS versions_seen
+    FROM proj_versions GROUP BY ALL
+), top AS (
+    SELECT c.* FROM version_candidates c JOIN latest l USING (package_id, entity_version)
+)
+SELECT t.package_id,
+       t.entity_version,
+       CASE WHEN t.n_contents > 1 THEN 'CONFLICT' ELSE cv.status END   AS status,
+       cv.location,
+       cv.event_time                                                     AS status_since,
+       t.n_contents > 1                                                  AS has_conflict,
+       t.statuses                                                        AS candidate_statuses,
+       l.versions_seen,
+       l.versions_seen = t.entity_version                                AS history_complete
+FROM top t
+JOIN latest l ON l.package_id = t.package_id
+LEFT JOIN clean_versions cv ON cv.package_id = t.package_id
+                           AND cv.entity_version = t.entity_version;
+
+CREATE OR REPLACE VIEW delivery_facts AS
+WITH per_pkg AS (
+    SELECT package_id,
+           min(event_time) FILTER (WHERE status = 'CREATED' AND entity_version = 1) AS created_at,
+           count(*) FILTER (WHERE status = 'EXCEPTION'
+                            AND event_type = 'PACKAGE_STATUS_CHANGED')             AS failed_attempts,
+           bool_or(event_type = 'PACKAGE_STATUS_CORRECTED')                         AS corrected,
+           count(*)                                                                 AS clean_versions
+    FROM clean_versions GROUP BY ALL
+), conflicted AS (
+    SELECT DISTINCT package_id FROM version_conflicts
+)
+SELECT s.package_id,
+       s.status,
+       p.created_at,
+       CASE WHEN s.status = 'DELIVERED' THEN s.status_since END                   AS delivered_at,
+       CASE WHEN s.status = 'DELIVERED'
+            THEN (epoch(s.status_since) - epoch(p.created_at)) / 3600.0 END       AS hours_to_deliver,
+       coalesce(p.failed_attempts, 0)                                             AS failed_attempts,
+       coalesce(p.corrected, false)                                               AS corrected,
+       s.history_complete AND c.package_id IS NULL                                AS history_clean
+FROM current_status s
+LEFT JOIN per_pkg p USING (package_id)
+LEFT JOIN conflicted c USING (package_id);
+
+CREATE OR REPLACE VIEW delivery_metrics AS
+SELECT count(*)                                                              AS packages,
+       count(*) FILTER (WHERE status = 'DELIVERED')                          AS delivered,
+       count(*) FILTER (WHERE status IN ('CREATED','PICKED_UP','IN_TRANSIT',
+                                         'OUT_FOR_DELIVERY'))                AS in_flight,
+       count(*) FILTER (WHERE status = 'EXCEPTION')                          AS exceptions,
+       count(*) FILTER (WHERE status = 'CONFLICT')                           AS conflicts,
+       count(*) FILTER (WHERE corrected)                                     AS corrected,
+       round(avg(hours_to_deliver), 2)                                       AS avg_hours_to_deliver,
+       round(quantile_cont(hours_to_deliver, 0.5), 2)                        AS p50_hours,
+       round(quantile_cont(hours_to_deliver, 0.9), 2)                        AS p90_hours,
+       round(count(*) FILTER (WHERE status = 'DELIVERED' AND failed_attempts = 0)
+             / nullif(count(*) FILTER (WHERE status = 'DELIVERED'), 0), 4)  AS first_attempt_rate,
+       count(*) FILTER (WHERE NOT history_clean)                             AS packages_with_unclean_history
+FROM delivery_facts;
+"""
+
+# Raw row -> projected row. Used by BOTH the incremental path and rebuild, so they
+# cannot drift apart. content_sha: event_time as integer microseconds (timezone-proof).
+_INSERT = """
+INSERT OR IGNORE INTO proj_versions
+SELECT event_id, package_id, entity_version, event_type, event_time,
+       payload::JSON ->> 'status',
+       payload::JSON ->> 'location',
+       TRY_CAST(payload::JSON ->> 'corrects_version' AS BIGINT),
+       TRY_CAST(payload::JSON ->> 'effective_time' AS TIMESTAMPTZ),
+       md5(concat_ws('|', event_type, CAST(epoch_us(event_time) AS VARCHAR), payload)),
+       $snap
+FROM {src}
+"""
+
+
+class LineageBroken(RuntimeError):
+    """The last applied snapshot is no longer an ancestor of the current one
+    (rolled back or expired). Incremental is unsafe: call rebuild()."""
+
+
+class NeedsRebuild(RuntimeError):
+    """A snapshot that is not a plain append (delete/overwrite) changed existing rows."""
+
+
+class Projector:
+    def __init__(self, path: str | Path, table: Table, name: str = "raw_to_projections"):
+        self.path, self.table, self.name = Path(path), table, name
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.con = duckdb.connect(str(self.path))
+        self.con.execute("SET TimeZone = 'UTC'")      # deterministic timestamp rendering
+        self.con.execute(SCHEMA)
+        self.con.execute(VIEWS)
+
+    # ------------------------------------------------------------ progress
+    def _progress(self) -> tuple[int | None, int, int, int]:
+        r = self.con.execute("SELECT last_snapshot_id, snapshots_applied, files_read, rows_read"
+                             " FROM proj_progress WHERE name = ?", [self.name]).fetchall()
+        return tuple(r[0]) if r else (None, 0, 0, 0)
+
+    def _save_progress(self, snap_id, snaps, files, rows) -> None:
+        self.con.execute("INSERT OR REPLACE INTO proj_progress VALUES (?, ?, ?, ?, ?)",
+                         [self.name, snap_id, snaps, files, rows])
+
+    def _snapshots_since(self, last_id: int | None):
+        t = self.table.refresh()
+        chain, s = [], t.current_snapshot()
+        while s is not None and s.snapshot_id != last_id:
+            chain.append(s)
+            s = t.snapshot_by_id(s.parent_snapshot_id) if s.parent_snapshot_id else None
+        if last_id is not None and s is None:
+            raise LineageBroken(f"snapshot {last_id} is not an ancestor of the current snapshot")
+        return list(reversed(chain))
+
+    def _added_files(self, snap) -> list[str]:
+        files = []
+        for mf in snap.manifests(self.table.io):
+            if mf.added_snapshot_id != snap.snapshot_id:
+                continue                                # manifest carried over from older snapshots
+            for e in mf.fetch_manifest_entry(self.table.io, discard_deleted=True):
+                if e.snapshot_id == snap.snapshot_id:
+                    files.append(e.data_file.file_path.removeprefix("file://"))
+        return files
+
+    # ------------------------------------------------------------ public
+    def apply_incremental(self) -> dict:
+        """Apply every snapshot after the last applied one, oldest first, reading ONLY the
+        data files each snapshot added. One DuckDB transaction: all or nothing. Re-running
+        is harmless (INSERT OR IGNORE on event_id)."""
+        last, n_snaps, n_files, n_rows = self._progress()
+        new = self._snapshots_since(last)
+        stats = {"snapshots": 0, "files": 0, "rows_read": 0}
+        if not new:
+            return stats
+        self.con.execute("BEGIN")
+        try:
+            for snap in new:
+                op = snap.summary.operation
+                if op == Operation.REPLACE:
+                    continue        # compaction rewrote files; no new logical rows (M11)
+                if op != Operation.APPEND:
+                    raise NeedsRebuild(f"snapshot {snap.snapshot_id} is a {op.value}")
+                files = self._added_files(snap)
+                if files:
+                    rel = f"read_parquet({files!r})"
+                    stats["rows_read"] += self.con.execute(f"SELECT count(*) FROM {rel}").fetchall()[0][0]
+                    self.con.execute(_INSERT.format(src=rel), {"snap": snap.snapshot_id})
+                stats["snapshots"] += 1
+                stats["files"] += len(files)
+            self._save_progress(new[-1].snapshot_id, n_snaps + stats["snapshots"],
+                                n_files + stats["files"], n_rows + stats["rows_read"])
+            self.con.execute("COMMIT")
+        except BaseException:
+            self.con.execute("ROLLBACK")
+            raise
+        return stats
+
+    def rebuild(self) -> dict:
+        """The reference path: throw everything away and recompute from the CURRENT snapshot."""
+        t = self.table.refresh()
+        snap = t.current_snapshot()
+        self.con.execute("BEGIN")
+        try:
+            self.con.execute("DELETE FROM proj_versions")
+            rows = 0
+            if snap is not None:
+                arrow = t.scan().to_arrow()
+                rows = arrow.num_rows
+                self.con.register("raw_snapshot", arrow)
+                self.con.execute(_INSERT.format(src="raw_snapshot"), {"snap": snap.snapshot_id})
+                self.con.unregister("raw_snapshot")
+            self._save_progress(snap.snapshot_id if snap else None, len(t.snapshots()), 0, rows)
+            self.con.execute("COMMIT")
+        except BaseException:
+            self.con.execute("ROLLBACK")
+            raise
+        return {"rows_read": rows, "snapshot_id": snap.snapshot_id if snap else None}
+
+    def fingerprint(self, view: str) -> str:
+        """Order-independent hash of a view's contents (lineage columns excluded)."""
+        cols = "* EXCLUDE (source_snapshot_id)" if view == "proj_versions" else "*"
+        return self.con.execute(
+            f"SELECT md5(string_agg(r, '\n' ORDER BY r)) FROM "
+            f"(SELECT CAST(t AS VARCHAR) AS r FROM (SELECT {cols} FROM {view}) t)").fetchall()[0][0]
+
+    def sql(self, q: str, params=None):
+        return self.con.execute(q, params or []).fetchall()
+
+    def close(self) -> None:
+        self.con.close()
