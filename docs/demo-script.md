@@ -6,7 +6,7 @@ runs locally, stops by itself, and uses fictional data.
 **Before you start** (on AC power):
 ```bash
 cd "Project 3"
-.venv/bin/pytest                 # 202 passed (about 48 s; includes the crash matrix and fencing tests)
+.venv/bin/pytest                 # 209 passed (about 55 s; includes the crash matrix and fencing tests)
 ```
 
 ## Part 1: the story (6 min) — `python -m parcel_lakehouse.demo --pause`

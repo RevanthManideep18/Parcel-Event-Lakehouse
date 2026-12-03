@@ -12,6 +12,13 @@ What it produces at the SOURCE (things the real business does):
 
 Transport problems (duplicates, reordering, lateness, corruption, conflicts)
 are NOT made here; see chaos.py.  The outbox stays a clean source of truth.
+
+PRODUCER CLOCK SKEW (after M12, off by default): a hub's scanner clock is wrong by a fixed
+offset.  The scan still HAPPENS (and is recorded, and gets its version) at the true time;
+only the event_time it stamps is shifted.  So outbox order and entity versions stay right,
+while event_time can run backwards within a journey.  Only hub scans carry a location, so
+only hub clocks can be modelled here -- and only hub clocks can be detected downstream: a
+skewed courier handheld would need a device id in the event (a contract change).
 """
 
 from __future__ import annotations
@@ -44,6 +51,14 @@ class GenConfig:
     # M10: producers upgraded to contract v2 at this (fictional) time: events RECORDED
     # from then on are schema_version 2, and CREATED events carry the optional weight.
     v2_cutover: datetime | None = None
+    # After M12: (hub, hours) pairs, e.g. (("HUB-EAST", 5.0),). Each IN_TRANSIT scan at that
+    # hub is stamped true_time + hours. No RNG is used, so other seeds' output is unchanged.
+    clock_skew: tuple[tuple[str, float], ...] = ()
+
+    def __post_init__(self):
+        unknown = {h for h, _ in self.clock_skew} - set(HUBS)
+        if unknown:
+            raise ValueError(f"clock_skew names unknown hubs {sorted(unknown)}; known: {HUBS}")
 
 
 @dataclass(frozen=True)
@@ -120,7 +135,9 @@ def generate(conn, cfg: GenConfig = GenConfig()) -> dict:
     planned.sort(key=lambda p: (p.recorded, p.package_id))
     planned = planned[: cfg.max_events]  # bounded; cut journeys become "in flight"
 
-    stats = {"events": 0, "corrections": 0, "skipped_corrections": 0, "v2_events": 0}
+    stats = {"events": 0, "corrections": 0, "skipped_corrections": 0, "v2_events": 0,
+             "skewed_events": 0}
+    skew = {h: timedelta(hours=x) for h, x in cfg.clock_skew}
     wrng = random.Random(cfg.seed + 1)   # separate RNG: v2 fields never disturb the main stream
     for p in planned:
         v2 = cfg.v2_cutover is not None and p.recorded >= cfg.v2_cutover
@@ -134,8 +151,10 @@ def generate(conn, cfg: GenConfig = GenConfig()) -> dict:
             stats["corrections"] += 1
         else:
             weight = wrng.randint(50, 30_000) if v2 and p.status == "CREATED" else None
+            offset = skew.get(p.location)                 # the scanner's clock, not the truth
+            stats["skewed_events"] += offset is not None
             opdb.record_status_change(conn, p.package_id, p.status,
-                                      event_time=_iso(p.event_time),
+                                      event_time=_iso(p.event_time + (offset or timedelta())),
                                       location=p.location, event_id=p.event_id,
                                       schema_version=sv, weight_grams=weight)
         stats["events"] += 1

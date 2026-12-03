@@ -105,6 +105,7 @@ caffeinate -i -s .venv/bin/python -m parcel_lakehouse.m11_demo   # M11: metrics/
 .venv/bin/python -m parcel_lakehouse.crashtest        # M12: kill real processes at 10 crash points, check invariants (~10 s)
 # a second run with the same consumer name while one is running is refused: ConsumerBusy (fencing, lease.py)
 caffeinate -i -s .venv/bin/python -m parcel_lakehouse.bench   # M12: benchmarks -> data/m12/bench/results.json (~1 min)
+.venv/bin/python -m parcel_lakehouse.clock_skew_demo  # skewed scanner clocks: detection, and a watermark a runaway clock can't move
 ```
 
 ## Guarantees and assumptions
@@ -211,6 +212,9 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 | Each consumer has its own dedupe index; two consumer names on one `state.db` don't starve each other (old files are rekeyed in place) | after M12 | `test_each_consumer_has_its_own_dedupe_index`, `test_old_dedupe_table_keyed_by_event_id_alone_is_rekeyed` |
 | **Conflict decisions are events** (`CONFLICT_RESOLVED`, contract v3, compatible with v2): a decision settles a CONFLICT, the latest decision wins, it never becomes a status or rolls one back, a decision naming a missing event changes nothing and is reported, and arrival order doesn't matter | after M12 | `test_a_decision_settles_the_conflict_and_never_becomes_a_status_itself`, `test_the_latest_decision_wins_and_the_earlier_one_stays_as_history`, `test_a_decision_naming_a_missing_event_changes_nothing_and_is_reported`, `test_a_decision_about_an_old_version_does_not_roll_status_back`, `test_arrival_order_does_not_matter`, `test_v3_adds_only_a_new_event_type_so_it_is_compatible` |
 | Decisions flow through the pipeline, make `current_status` equal the source for every package, and **survive a replay** into a separate table; a late decision doesn't move the window watermark | after M12 | `test_decisions_flow_through_the_pipeline_and_survive_a_replay`, `test_a_late_decision_does_not_move_the_event_time_watermark` |
+| **Producer clock skew** (generator, off by default) shifts only the stamp of scans at the skewed hubs; ids, versions and outbox order are unchanged, and so is every package's status | after M12 | `test_skew_only_shifts_the_stamp_of_scans_at_skewed_hubs`, `test_status_does_not_depend_on_clocks` |
+| Skewed hub clocks are detected: time reversals appear only with skew, and the per-hub offset estimate flags exactly the skewed hubs (within 0.75 h of the truth) | after M12 | `test_reversals_appear_only_with_skew`, `test_offset_estimates_find_exactly_the_skewed_hubs` |
+| With `watermark_by="source_median"`, a runaway clock (+30 days) doesn't move the watermark or cause extra restatements; with `max` it does. Both converge to the same numbers | after M12 | `test_a_runaway_clock_moves_max_but_not_the_source_median`, `test_sliced_publishing_under_a_runaway_clock` |
 
 The crash matrix was mutation-checked: making recovery ignore commit evidence turns 4 of 10 cases red, with 18–36 duplicate rows each, **while the projection stays identical**. Duplicates must be checked on the raw table. The fencing tests were mutation-checked too: removing the OS lock fails 2 of them, and removing the epoch check fails the other 2. So were the decision tests: 5 mutations (ignore decisions, let a decision count as the latest status, let decisions move the watermark, accept the type in any version, share the dedupe index) each fail 1–4 tests.
 
@@ -220,7 +224,7 @@ The crash matrix was mutation-checked: making recovery ignore commit evidence tu
 - **Durability = survives process and kernel crashes**, tested by the crash matrix. On macOS, plain `fsync` doesn't flush the drive cache. Surviving power loss needs `PRAGMA fullfsync=ON`, measured at **40× slower** per outbox commit (0.1 ms → 4 ms, [benchmarks](docs/benchmarks.md)), and off by default (ADR-019). Power loss can't be tested here.
 - **Maintenance assumes no writer is running.** The orphan safety margin only protects against mistakes.
 - **Decisions choose among delivered events only.** `CONFLICT_RESOLVED` can't say "neither is right"; that needs a correction from the source. The decisions in the demo come from a *simulated* operator who checks the source system.
-- **Producer clocks are trusted.** `event_time` comes from the producer; clock skew isn't modelled, so a skewed producer can move the M9 watermark.
+- **Producer clocks: hub clocks only.** Skew is modelled, detected and estimated per hub, because only hub scans carry a location; a skewed courier handheld would need a device ID in the event. The offset estimator assumes gaps into and out of a scan are alike for an honest clock (true for this generator, not for real data without per-step baselines). Skew is reported, not corrected. The robust watermark (`source_median`) is opt-in: with honest clocks it trailed `max` by about 43 h at the end of the demo data and left 2 of 4 days provisional.
 - **Commit-evidence lookup is a row scan** (no index on `batch_id`): fine at 10,000 rows (0.16 s), linear in table size.
 - Not **CDC** (we read an outbox table, not the database log), not a Kafka replacement, not distributed exactly-once. See [the PostgreSQL/Debezium/Kafka version](docs/postgres-debezium-kafka.md).
 

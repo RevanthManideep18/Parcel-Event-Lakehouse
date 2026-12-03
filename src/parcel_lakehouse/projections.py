@@ -153,6 +153,39 @@ JOIN latest l ON l.package_id = t.package_id
 LEFT JOIN clean_versions cv ON cv.package_id = t.package_id
                            AND cv.entity_version = t.entity_version;
 
+-- After M12: event_time along each journey, in VERSION order (facts the source stated, not
+-- corrections, whose event_time is when the correction was made). NOT load-bearing for this
+-- generator -- a correction is always stamped later and has no hub -- so removing the filter
+-- fails no test (mutation-checked); it is kept because it is the right definition.
+CREATE OR REPLACE VIEW fact_sequence AS
+SELECT package_id, entity_version, status, location, event_time,
+       lag(event_time)  OVER w AS prev_time,
+       lead(event_time) OVER w AS next_time
+FROM clean_versions WHERE event_type = 'PACKAGE_STATUS_CHANGED'
+WINDOW w AS (PARTITION BY package_id ORDER BY entity_version);
+
+-- the clock went backwards between two consecutive facts of one package
+CREATE OR REPLACE VIEW time_reversals AS
+SELECT package_id, entity_version, status, location,
+       round((epoch(prev_time) - epoch(event_time)) / 3600.0, 2) AS backwards_h
+FROM fact_sequence WHERE event_time < prev_time;
+
+-- Per hub: a clock +s ahead makes gaps INTO its scans s longer and gaps OUT of them s
+-- shorter, so (median in - median out) / 2 estimates s. Assumes in/out gaps are alike
+-- for an honest clock (true for this generator; real data would need per-step baselines).
+CREATE OR REPLACE VIEW clock_skew_estimates AS
+SELECT location,
+       count(*)                                                              AS scans,
+       round(median(epoch(event_time) - epoch(prev_time)) / 3600.0, 2)       AS median_gap_in_h,
+       round(median(epoch(next_time) - epoch(event_time)) / 3600.0, 2)       AS median_gap_out_h,
+       round((median(epoch(event_time) - epoch(prev_time))
+              - median(epoch(next_time) - epoch(event_time))) / 7200.0, 2)   AS est_offset_h,
+       count(*) FILTER (WHERE event_time < prev_time OR next_time < event_time) AS reversals,
+       abs(est_offset_h) >= 1.0                                              AS suspect
+FROM fact_sequence
+WHERE location IS NOT NULL AND prev_time IS NOT NULL AND next_time IS NOT NULL
+GROUP BY location;
+
 CREATE OR REPLACE VIEW delivery_facts AS
 WITH per_pkg AS (
     SELECT package_id,

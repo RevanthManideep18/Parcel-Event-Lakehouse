@@ -205,3 +205,8 @@ Real and simulated failures: what happened, why, and what changed.
 ## 2026-12-02 — After M12: a test that couldn't fail, and a restatement nobody could read
 - `test_a_decision_about_an_old_version_does_not_roll_status_back` survived the exact mutation it was written for. It gave the decision version 3 while a later fact had version 4, which can't happen through the outbox (a decision takes the *next* version). With version 5 it fails under the mutation as it should.
 - The demo's restatement read "156 → 156 delivered (+0 −0)": a FINAL day was restated with nothing visibly changed. The real change was `avg_hours` (two packages' start times became known when their version 1 was settled). Restatement reasons now name the field that changed.
+
+## 2026-12-02 — After M12: clock skew work
+- **The robust watermark has a price I didn't expect to be that large.** With honest clocks, `source_median` trailed `max` by about 43 h at the end of the data (hubs go quiet before the last deliveries), leaving half the days provisional. That's why it's opt-in (ADR-022), not the default.
+- **A surviving mutation:** removing the "facts only, no corrections" filter from `fact_sequence` failed no test. In this generator a correction is always stamped later and has no hub, so the filter isn't load-bearing. Kept, with a comment saying so (like M10's `union_by_name`).
+- **I repeated an old mistake and caught it:** a new test named temp files with `id(...)`, the exact pattern from the M10 entry (Python reuses object IDs). Renamed to explicit names before committing.

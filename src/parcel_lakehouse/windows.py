@@ -76,6 +76,15 @@ class WindowPolicy:
     bounded_delay: timedelta = timedelta(hours=1)       # normal out-of-orderness
     allowed_lateness: timedelta = timedelta(hours=12)   # how long a closed day stays open
     window: timedelta = timedelta(days=1)
+    # After M12. "max": max(event_time) - delay (M9). "source_median": the MEDIAN over sources
+    # (each location, plus one bucket for events without one) of each source's latest
+    # event_time, minus delay. One runaway clock can't drag it forward; it takes most
+    # sources. Cost: it trails "max", so days finalise later (measured in the skew demo).
+    watermark_by: str = "max"
+
+    def __post_init__(self):
+        if self.watermark_by not in ("max", "source_median"):
+            raise ValueError(f"watermark_by must be 'max' or 'source_median', not {self.watermark_by!r}")
 
     def is_final(self, window_start, watermark: datetime) -> bool:
         start = datetime(window_start.year, window_start.month, window_start.day, tzinfo=timezone.utc)
@@ -108,8 +117,12 @@ class WindowPublisher:
         """max(event_time) - bounded_delay, but never lower than the last one published.
         Only FACTS count: a CONFLICT_RESOLVED event is stamped when someone decided (maybe
         weeks later) and would otherwise finalise every open window at once."""
-        [(max_t,)] = self.proj.sql("SELECT max(event_time) FROM proj_versions"
-                                   " WHERE event_type <> 'CONFLICT_RESOLVED'")
+        facts = "FROM proj_versions WHERE event_type <> 'CONFLICT_RESOLVED'"
+        if self.policy.watermark_by == "source_median":
+            [(max_t,)] = self.proj.sql(f"SELECT quantile_disc(m, 0.5) FROM (SELECT max(event_time) AS m"
+                                       f" {facts} GROUP BY coalesce(location, '(none)'))")
+        else:
+            [(max_t,)] = self.proj.sql(f"SELECT max(event_time) {facts}")
         prev = self.con.execute("SELECT watermark FROM publisher_state WHERE id = 1").fetchall()
         candidates = [w for w in ((max_t - self.policy.bounded_delay) if max_t else None,
                                   prev[0][0] if prev else None) if w is not None]

@@ -292,3 +292,31 @@ A larger allowance means fewer corrections but later final numbers. 12 h covers 
 - M10's "too-new producer" example moved from v3 to v4.
 - The validator now rejects a known event type used with a version that lacks it (`BAD:event_type`). Before, it silently skipped payload validation.
 - `PublishReport` restatement reasons now name what changed (`avg_hours`, `revoked`), not only counts.
+
+## ADR-022: Producer clock skew: simulate per hub, detect, and an opt-in robust watermark (after M12)
+**Context:** `event_time` is stamped by the producer's clock. M9's watermark is `max(event_time) − 1 h`, so one device whose clock runs ahead can finalise every open day at once.
+
+**Decision:**
+- **Generator:** `clock_skew=(("HUB-EAST", 5.0), …)`. Scans at that hub are stamped `true time + offset`; recording order and entity versions follow true time. It draws no random numbers, so existing seeds are unchanged. Only hubs, because only hub scans carry a location.
+- **Detection** (projection views):
+  - `fact_sequence`: facts in version order.
+  - `time_reversals`: event time going backwards between consecutive versions.
+  - `clock_skew_estimates`: per hub, (median gap in − median gap out) / 2, flagged when |estimate| ≥ 1 h.
+- **Watermark:** `WindowPolicy(watermark_by="source_median")` = the median over sources (each location, plus one bucket for no location) of each source's latest event time, minus the delay. The default stays `max`.
+
+**Measured** (600 packages, `clock_skew_demo`):
+
+| | |
+|---|---|
+| Statuses and delivery times | identical with or without skew |
+| Time reversals | 0 → 199 |
+| Estimates | HUB-EAST +5.42 h (true +5), HUB-WEST −3.36 h (true −3), honest hubs within 0.17 h. The ~0.4 h overshoot comes from journeys where both skewed hubs are adjacent |
+| Runaway hub (+30 days) | `max` jumped to December 6; `source_median` didn't move |
+| Sliced publishing, runaway | `max` produced 11 restatements vs 2 for `source_median` (the same as with honest clocks); latest numbers converged under both |
+
+**Why `source_median` isn't the default:**
+- With honest clocks it trailed `max` by about 43 h at the end of the data, because hubs scan mid-journey and go quiet before the last deliveries (source *idleness*). That left 2 of 4 days PROVISIONAL, where `max` finalised all 4. It also gained nothing there: 2 restatements either way.
+- So it's a trade: robustness to bad clocks for later finality.
+- Stream processors (Flink) take the *minimum* over sources plus an idleness timeout. A median tolerates a minority of bad sources without needing a timeout.
+
+**Not done:** correcting skewed stamps (that needs a fix at the device, or a correction from the source); device-level attribution (needs a device ID in the contract); per-step baselines for the estimator on real data.

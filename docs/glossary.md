@@ -147,3 +147,8 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 
 - **Control event (after M12):** an event that changes how other events are interpreted, rather than stating a fact. `CONFLICT_RESOLVED` is one: it never becomes a status, and its `event_time` (when someone decided) doesn't move the event-time watermark.
 - **Audit trail (after M12):** every decision kept with who made it, why and when, including decisions that were later replaced. Here the replaced decisions stay in `proj_versions`; only the latest per version applies.
+
+- **Clock skew (after M12):** a device's clock is off by some amount, so the times it stamps are wrong even though the events really happened in order.
+- **Time reversal (after M12):** within one package, a later version carries an earlier `event_time`. With honest clocks it can't happen here, so it's a skew signal.
+- **Per-source watermark (after M12):** compute each source's progress separately and combine them (min, or median here), so one fast or broken source can't move event time for everyone.
+- **Source idleness (after M12):** a source that stops sending holds a min- or median-based watermark back. Flink handles it with an idleness timeout; here it showed up as a 43 h lag at the end of the data.

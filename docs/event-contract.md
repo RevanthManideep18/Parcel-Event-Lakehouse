@@ -7,7 +7,7 @@ Every event, wherever it is stored (outbox row, queue message, Iceberg row), has
 | `event_id` | string (UUID) | producer, at write time | Globally unique identity of this event. **The dedupe key.** Redelivering the same event keeps the same ID. |
 | `package_id` | string, e.g. `PKG-000042` | producer | The entity the event is about. Fictional IDs only. |
 | `entity_version` | int ≥ 1 | producer, inside the transaction | The package's state version after this change. Strictly +1 per change. Used to order events for one package. |
-| `event_time` | ISO-8601 UTC | producer | When it happened in the real world (the scan). May be earlier than when we hear about it. |
+| `event_time` | ISO-8601 UTC | producer | When it happened in the real world (the scan), **as the producer's clock says**. May be earlier than when we hear about it, and may be wrong by the device's clock skew (see ADR-022). |
 | `ingestion_time` | ISO-8601 UTC | **consumer** | When the lakehouse received it. Not in the outbox, because the producer can't know it. |
 | `event_type` | string | producer | `PACKAGE_STATUS_CHANGED`, `PACKAGE_STATUS_CORRECTED` (M2), or `CONFLICT_RESOLVED` (v3) |
 | `schema_version` | int | producer | Version of the payload's shape. v1 = `1`. |
