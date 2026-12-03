@@ -419,6 +419,7 @@ class Pipeline:
         valid: list[tuple[dict, str]] = []    # (row, content_sha)
         valid_raw: dict[str, str] = {}        # event_id -> raw, to quarantine sink rejects verbatim
         created_by_id: dict[str, str] = {}    # event_id -> outbox created_at (latency)
+        seq_by_id: dict[str, int] = {}        # event_id -> outbox seq (M12: safe dedupe pruning)
         rejects: list[QuarantineItem] = []
         for env in envs:
             ev, errs = contract.validate(env.raw)
@@ -439,6 +440,8 @@ class Pipeline:
                 m._max_event_time = ev.event_time
                 m.event_lateness.observe(0.0)
             valid_raw.setdefault(ev.event_id, env.raw)
+            if env.outbox_seq is not None:
+                seq_by_id.setdefault(ev.event_id, env.outbox_seq)
             if env.created_at:
                 created_by_id.setdefault(ev.event_id, env.created_at)
 
@@ -470,8 +473,9 @@ class Pipeline:
         intent = bool(self.state and rows)
         if intent:
             self.state.begin_batch(self.consumer, batch_no, self.sink.batch_id_for(batch_no),
-                                   watermark_after, [(r["event_id"], sha_by_id[r["event_id"]])
-                                                     for r in rows])
+                                   watermark_after,
+                                   [(r["event_id"], sha_by_id[r["event_id"]], seq_by_id.get(r["event_id"]))
+                                    for r in rows])
         budget = [max(1, int(len(rows) * cfg.max_reject_fraction))]  # poison rows allowed
         t_write = time.monotonic()
         written = self._write_isolating_poison(batch_no, rows, "", valid_raw, budget)
@@ -492,7 +496,8 @@ class Pipeline:
         # 6) seen_events + checkpoint (+ ledger COMMITTED): one SQLite transaction
         m.checkpoint_seq = watermark_after
         m.max_checkpoint_lag = max(m.max_checkpoint_lag, m.last_outbox_seq - watermark_after)
-        done_rows = [(r["event_id"], sha_by_id[r["event_id"]]) for r in written]
+        done_rows = [(r["event_id"], sha_by_id[r["event_id"]], seq_by_id.get(r["event_id"]))
+                     for r in written]
         if intent:
             self.state.finish_batch(self.consumer, batch_no, watermark_after, done_rows,
                                     note=f"{len(written)}/{len(rows)} written")

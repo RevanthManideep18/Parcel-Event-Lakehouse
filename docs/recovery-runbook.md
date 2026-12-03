@@ -48,3 +48,19 @@ This means two writers used the same consumer name, or a `batch_id` was reused, 
 - `CONTRACT`: bad input from upstream. Fix it at the source; the fixed events will arrive as new outbox rows.
 - `SINK_REJECTED`: valid by contract but not storable. Usually a contract rule is missing; add it.
 - `DUPLICATE_CONFLICT`: the same `event_id` with different content. Treat it as a producer bug (ID reuse) and investigate the source.
+
+## 7. What each crash point leaves behind
+Measured by `python -m parcel_lakehouse.crashtest` (M12): a real process killed at each point, then restarted. Use it to recognise what you find after a crash. In every case, a plain restart is the whole fix.
+
+| Died… | Left behind | Restart settles it as | Leftovers |
+|---|---|---|---|
+| after the PENDING intent, before the Iceberg write | PENDING batch, nothing in Iceberg | `ABORTED`, rows re-delivered | none |
+| **inside** the Iceberg catalog commit (files written, pointer not swapped) | PENDING batch, unreferenced Parquet/manifest files | `ABORTED`, rows re-delivered | **orphan files** (3 in the test): remove with `maintenance.remove_orphans` |
+| after the Iceberg commit, before state.db | PENDING batch, rows in Iceberg | `RECOVERED_COMMITTED`, no rewrite | none |
+| inside the SQLite state transaction | SQLite rolled it back, so the same as the row above | `RECOVERED_COMMITTED` | none |
+| after the state transaction | nothing pending | nothing to do | none |
+| in the middle of poison bisection | PENDING batch, some halves in Iceberg | `PARTIAL`, the rest re-delivered and deduped | none |
+| during recovery itself | still PENDING (recovery's own transaction rolled back) | settled by the next start | none |
+
+## 8. Dedupe index retention
+Prune with `maintenance.prune_seen_events(state, consumer)`, which forgets only entries with `outbox_seq ≤ checkpoint`. **Never prune by batch count or age**: while a late event holds the checkpoint back, any number of batches can sit above it, and forgetting them duplicates rows on the next restart (ADR-017). Pre-M12 entries (no seq) are never pruned; they disappear only with a rebuild of the consumer into a new table.

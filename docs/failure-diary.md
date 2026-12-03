@@ -164,3 +164,19 @@ Real and simulated failures: what happened, why, and what changed.
 
 ## 2026-12-02 — M11: 1,106 s wall time for 19 s of CPU
 - `caffeinate -i` only prevents *idle* sleep. The power log shows `Entering Sleep state due to 'Maintenance Sleep'` on battery. Use `caffeinate -i -s` (and AC power) for long runs. Benchmark with CPU time or `time.perf_counter()` around the work, never the outer wall clock.
+
+## 2026-12-02 — M12: the M11 dedupe pruning rule could duplicate data
+- **What:** M11 pruned `seen_events` to "the last N batches". Your Q2 answer questioned whether the window and the checkpoint lag measure the same thing. They don't: lag is in outbox positions, the window is in batches of written IDs (about 95 per batch, not 100).
+- **Proved:** with late events holding the checkpoint back, crash at batch 8, prune by count (keep 2), restart → duplicate rows in Iceberg (`test_count_based_pruning_would_duplicate[by_count_UNSAFE]`).
+- **Fix:** prune only `outbox_seq ≤ checkpoint` (ADR-017).
+- **Lesson:** a retention window must be expressed in the same units as the thing that replays. Here that's the checkpoint, not time or count.
+
+## 2026-12-02 — M12: projections hid 36 duplicate rows
+- **What:** a mutation (recovery ignores evidence) made the crash matrix write 18–36 duplicate rows per case, but the projection fingerprint still matched the uncrashed run.
+- **Why:** identical duplicates collapse into one version in `proj_versions`, so `current_status` can't see them.
+- **Lesson:** check effectively-once on the **raw** table (count per `event_id`). A downstream check that looks right proves nothing about the layer below. Invariant I1 does this.
+
+## 2026-12-02 — M12: README errors found while adding M12
+- The guarantees "table" had blank lines between milestone groups. In GitHub Markdown a blank line ends a table, so everything after M3 rendered as plain text with pipes. Fixed by giving each group its own header row.
+- The sequence diagram claimed the snapshot properties carry `max_seq`. The code writes `pel.batch_id` and `pel.rows`. Fixed the diagram.
+- **Lesson:** docs drift like code. Re-read them against the code before each push.

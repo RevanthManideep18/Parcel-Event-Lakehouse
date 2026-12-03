@@ -27,6 +27,10 @@ M7 adds a batch LEDGER (write-ahead intent + commit evidence):
                    are re-delivered; the checkpoint does not move
 SQLite and Iceberg never share a transaction; the ledger + evidence make the outcome
 decidable after the fact instead.
+
+M12 stores each seen event's OUTBOX SEQ.  A restart re-delivers only seqs above the
+checkpoint, so a dedupe entry with outbox_seq <= checkpoint can never be needed again:
+that, not a batch count, is the safe pruning rule (maintenance.prune_seen_events).
 """
 
 from __future__ import annotations
@@ -67,6 +71,7 @@ CREATE TABLE IF NOT EXISTS batch_planned_rows (   -- only while a batch is PENDI
     batch_no    INTEGER NOT NULL,
     event_id    TEXT NOT NULL,
     content_sha TEXT NOT NULL,
+    outbox_seq  INTEGER,            -- M12; NULL only for rows written before M12
     PRIMARY KEY (consumer, batch_no, event_id)
 ) STRICT;
 
@@ -75,9 +80,20 @@ CREATE TABLE IF NOT EXISTS seen_events (
     content_sha  TEXT NOT NULL,      -- detects "same id, different content"
     consumer     TEXT NOT NULL,
     batch_no     INTEGER NOT NULL,
-    first_seen_at TEXT NOT NULL
+    first_seen_at TEXT NOT NULL,
+    outbox_seq   INTEGER             -- M12: where it came from; NULL = unknown (pre-M12)
 ) STRICT;
+CREATE INDEX IF NOT EXISTS seen_by_seq ON seen_events (consumer, outbox_seq);
 """
+
+
+MIGRATIONS = [("seen_events", "outbox_seq", "INTEGER"),
+              ("batch_planned_rows", "outbox_seq", "INTEGER")]
+
+
+def _rows(written) -> list[tuple[str, str, int | None]]:
+    """Accept (event_id, sha) or (event_id, sha, outbox_seq) tuples."""
+    return [(w[0], w[1], w[2] if len(w) > 2 else None) for w in written]
 
 
 def content_sha(canonical_json: str) -> str:
@@ -93,6 +109,7 @@ class PendingBatch:
     batch_id: str
     watermark_after: int
     planned: dict[str, str]          # event_id -> content_sha
+    seqs: dict[str, int | None] = None   # event_id -> outbox_seq (M12)
 
 
 @dataclass(frozen=True)
@@ -112,6 +129,10 @@ class StateStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA synchronous = FULL")
+        for table, col, typ in MIGRATIONS:          # add-only, idempotent (pre-M12 files)
+            cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            if cols and col not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         self._conn.executescript(SCHEMA)
 
     def load_checkpoint(self, consumer: str) -> Checkpoint:
@@ -155,8 +176,8 @@ class StateStore:
             try:
                 c.executemany(
                     "INSERT OR IGNORE INTO seen_events (event_id, content_sha, consumer, batch_no,"
-                    " first_seen_at) VALUES (?, ?, ?, ?, ?)",
-                    [(eid, sha, consumer, batch_no, now) for eid, sha in written])
+                    " first_seen_at, outbox_seq) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(eid, sha, consumer, batch_no, now, seq) for eid, sha, seq in _rows(written)])
                 self._set_checkpoint(c, consumer, watermark, batch_no, now)
                 c.execute("COMMIT")
             except BaseException:
@@ -190,8 +211,9 @@ class StateStore:
                           " planned_rows, watermark_after, created_at)"
                           " VALUES (?, ?, ?, 'PENDING', ?, ?, ?)",
                           (consumer, batch_no, batch_id, len(planned), watermark_after, now))
-                c.executemany("INSERT INTO batch_planned_rows VALUES (?, ?, ?, ?)",
-                              [(consumer, batch_no, eid, sha) for eid, sha in planned])
+                c.executemany("INSERT INTO batch_planned_rows (consumer, batch_no, event_id,"
+                              " content_sha, outbox_seq) VALUES (?, ?, ?, ?, ?)",
+                              [(consumer, batch_no, eid, sha, seq) for eid, sha, seq in _rows(planned)])
                 c.execute("COMMIT")
             except BaseException:
                 c.execute("ROLLBACK")
@@ -218,8 +240,8 @@ class StateStore:
             try:
                 c.executemany(
                     "INSERT OR IGNORE INTO seen_events (event_id, content_sha, consumer, batch_no,"
-                    " first_seen_at) VALUES (?, ?, ?, ?, ?)",
-                    [(eid, sha, consumer, batch_no, now) for eid, sha in written])
+                    " first_seen_at, outbox_seq) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(eid, sha, consumer, batch_no, now, seq) for eid, sha, seq in _rows(written)])
                 if move_checkpoint_to is not None:
                     self._set_checkpoint(c, consumer, move_checkpoint_to, batch_no, now)
                 upd = c.execute("UPDATE batch_ledger SET status = ?, resolved_at = ?, note = ?"
@@ -243,10 +265,11 @@ class StateStore:
                 " WHERE consumer = ? AND status = 'PENDING' ORDER BY batch_no", (consumer,)).fetchall()
             out = []
             for r in rows:
-                planned = dict(self._conn.execute(
-                    "SELECT event_id, content_sha FROM batch_planned_rows"
-                    " WHERE consumer = ? AND batch_no = ?", (consumer, r[0])).fetchall())
-                out.append(PendingBatch(r[0], r[1], r[2], planned))
+                prow = self._conn.execute(
+                    "SELECT event_id, content_sha, outbox_seq FROM batch_planned_rows"
+                    " WHERE consumer = ? AND batch_no = ?", (consumer, r[0])).fetchall()
+                out.append(PendingBatch(r[0], r[1], r[2], {x[0]: x[1] for x in prow},
+                                        {x[0]: x[2] for x in prow}))
         return out
 
     def ledger(self, consumer: str) -> list[sqlite3.Row]:

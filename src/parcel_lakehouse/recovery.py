@@ -54,7 +54,7 @@ def recover(state: StateStore, sink, consumer: str) -> list[Resolution]:
         if stray:
             raise RecoveryError(f"{b.batch_id}: sink holds {len(stray)} rows that were never "
                                 "planned for this batch (two writers? reused batch id?)")
-        landed = [(eid, b.planned[eid]) for eid in sorted(found)]
+        landed = [(eid, b.planned[eid], (b.seqs or {}).get(eid)) for eid in sorted(found)]
         if found and len(found) == len(b.planned):
             state.finish_batch(consumer, b.batch_no, b.watermark_after, landed,
                                status="RECOVERED_COMMITTED",

@@ -39,7 +39,7 @@ flowchart LR
     C -.-> OBS["logs + metrics"]
 ```
 
-### Sequence: one event, end to end (target design)
+### Sequence: one event, end to end
 
 ```mermaid
 sequenceDiagram
@@ -59,7 +59,7 @@ sequenceDiagram
     Prod->>Q: put(batch)  (blocks when full = backpressure)
     Cons->>Q: get(batch)
     Cons->>Cons: validate, dedupe, assign batch_id
-    Cons->>Ice: append(rows, snapshot_properties={batch_id, max_seq})
+    Cons->>Ice: append(rows with batch_id, snapshot_properties={pel.batch_id, pel.rows})
     Note over Cons,Ck: ⚡ crash window: Iceberg committed, checkpoint not yet
     Cons->>Ck: finish_batch: seen_events + checkpoint + ledger COMMITTED (one SQLite txn)
     Note over Cons,Ice: Before the append: begin_batch writes a PENDING intent (batch_id, planned rows).<br/>On restart: PENDING → ask Iceberg which rows carry that batch_id → COMMITTED / ABORTED / PARTIAL
@@ -82,7 +82,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 9 | **Event-time windows + late corrections** | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ✅ |
 | 10 | **Schema evolution, time travel, replay** | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ✅ |
 | 11 | **Observability + bounded resources** | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ✅ |
-| 12 | Hardening & delivery | crash-test matrix, benchmarks, runbook, demo script, the PostgreSQL/Debezium/Kafka version | ⬜ |
+| 12 | **Hardening & delivery** | crash-test matrix with real process kills, checkpoint-safe dedupe pruning, benchmarks (incl. `fullfsync`), demo script, the PostgreSQL/Debezium/Kafka version | ✅ |
 
 ## Run it
 
@@ -100,6 +100,10 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 caffeinate -i .venv/bin/python -m parcel_lakehouse.m09_demo   # M9: daily windows published while data trickles in; restatements
 caffeinate -i .venv/bin/python -m parcel_lakehouse.m10_demo   # M10: v1->v2 upgrade, rejected changes, time travel, replay vs incremental
 caffeinate -i -s .venv/bin/python -m parcel_lakehouse.m11_demo   # M11: metrics/logs/health at 10k events; compaction, expiry, orphans
+
+.venv/bin/python -m parcel_lakehouse.demo [--pause]   # the whole system in one ~3 s run (see docs/demo-script.md)
+.venv/bin/python -m parcel_lakehouse.crashtest        # M12: kill real processes at 10 crash points, check invariants (~10 s)
+caffeinate -i -s .venv/bin/python -m parcel_lakehouse.bench   # M12: benchmarks -> data/m12/bench/results.json (~1 min)
 ```
 
 ## Guarantees and assumptions
@@ -122,12 +126,16 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 | A micro-batch never exceeds `batch_size`, and a partial batch flushes after `batch_max_wait_s` | M3 | `test_batches_never_exceed_batch_size`, watch test |
 | A failure in either thread stops both; no hang, and the error is re-raised | M3 | `test_sink_failure_stops_both_threads_and_raises` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | A micro-batch becomes visible in Iceberg all at once or not at all | M4 | `test_crash_before_catalog_commit_leaves_table_unchanged` |
 | Each non-empty micro-batch is exactly one snapshot, with `batch_id` in its summary and in its rows | M4 | `test_pipeline_one_snapshot_per_nonempty_batch`, `test_batch_id_in_rows_matches_snapshot_property` |
 | Any earlier snapshot can be read (time travel) | M4 | `test_time_travel_reads_earlier_snapshot` |
 | The catalog survives a process restart | M4 | `test_catalog_persists_across_reopen` |
 | At most 11 `metadata.json` files are kept | M4 | `test_metadata_files_are_bounded` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | Every contract-rejected delivery is kept verbatim in the quarantine with its error codes | M5 | `test_contract_rejects_are_quarantined_not_dropped` |
 | Re-quarantining the same input does not add rows (`seen_count` goes up instead) | M5 | `test_quarantine_is_idempotent_across_reruns` |
 | Transient sink failures are retried with capped, jittered backoff, a limited number of times | M5 | `test_transient_sink_failures_are_retried_and_nothing_is_lost`, `test_retries_are_limited`, `test_backoff_is_capped_and_jittered` |
@@ -136,6 +144,8 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 | "Unknown" failures (`CommitStateUnknownException`, code bugs) are never retried or quarantined: the pipeline stops | M5 | `test_classify`, `test_code_bug_in_sink_stops_instead_of_quarantining_everything` |
 | A circuit breaker stops the run when too much of one batch is bad, or the quarantine grows too large | M5 | `test_systemic_permanent_failure_opens_the_circuit`, `test_flood_of_malformed_input_opens_the_circuit` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | The checkpoint never moves past an outbox row that isn't fully handled, even with reordering and late events | M6 | `test_checkpoint_never_passes_an_unwritten_event`, `test_watermark_only_advances_over_contiguous_finished_seqs` |
 | A restart resumes after the checkpoint, and batch numbers continue | M6 | `test_resume_reads_only_new_rows_and_continues_batch_numbers`, `test_second_run_reads_nothing_new` |
 | An `event_id` is written at most once, across duplicates and across a crash *before* the sink commit | M6 | `test_duplicates_are_dropped_within_a_run`, `test_crash_before_sink_commit_then_restart_gives_exactly_one_copy`, `test_iceberg_crash_and_resume_has_no_duplicate_event_ids` |
@@ -143,6 +153,8 @@ Each claim says which milestone adds it. A claim counts only once a test proves 
 | Seen event IDs and the checkpoint are recorded in one SQLite transaction | M6 | `test_record_batch_is_all_or_nothing` |
 | A checkpoint ahead of the outbox (source reset) is refused | M6 | `test_checkpoint_ahead_of_source_is_refused` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | A crash at any point between intent, Iceberg commit and state commit leaves exactly one copy of each event and loses none | M7 | `test_crash_matrix_exactly_one_copy_and_nothing_lost` (6 cases), `test_crash_between_sink_commit_and_state_commit_is_recovered_since_m7` |
 | `CommitStateUnknownException` is settled by commit evidence (landed → success, not landed → retry) | M7 | `test_commit_state_unknown_is_resolved_by_evidence` |
 | A retry never re-commits a batch that already landed | M7 | `test_error_after_a_successful_commit_is_not_retried_into_a_duplicate`, `test_without_evidence_the_same_error_would_duplicate` |
@@ -153,6 +165,8 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 
 **What this is not:** distributed exactly-once. These guarantees assume one consumer process per consumer name, one machine, and a sink whose evidence query reads its latest committed state. See the [recovery runbook](docs/recovery-runbook.md).
 
+| Guarantee | Since | Test |
+|---|---|---|
 | Current status is decided by `entity_version` alone, not by arrival order, batching or event time | M8 | `test_out_of_order_arrival_still_gives_highest_version`, `test_version_beats_event_time` |
 | Every non-conflicting package's status equals the operational DB's `packages` table | M8 | `test_current_status_matches_the_operational_database` |
 | A version with conflicting content becomes `CONFLICT` (true status among the candidates) and is left out of delivery facts | M8 | `test_equal_version_different_content_is_a_conflict`, `test_conflict_at_an_older_version_keeps_current_status_but_flags_history` |
@@ -160,17 +174,23 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 | Incremental projection (only newly added files) equals a full rebuild | M8 | `test_incremental_equals_rebuild_after_many_runs` |
 | A broken snapshot lineage or a non-append snapshot forces a rebuild instead of a wrong incremental | M8 | `test_broken_lineage_requires_rebuild`, `test_a_delete_snapshot_requires_rebuild` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | A delivery is counted in the UTC day it *happened* (event time), whenever it arrived | M9 | `test_window_is_the_event_day_not_the_arrival_day` |
 | A day stays PROVISIONAL until watermark ≥ day end + allowance, then becomes FINAL; the watermark never moves backwards | M9 | `test_provisional_until_watermark_passes_end_plus_allowance`, `test_watermark_never_moves_backwards` |
 | Late data within the allowance updates provisional numbers; after close it appends a RESTATED version with the packages added/removed. Published versions are never edited | M9 | `test_late_within_allowance_updates_the_provisional_number_quietly`, `test_late_after_close_is_a_restatement_and_history_is_kept`, `test_correction_after_close_restates_and_removes_the_delivery` |
 | However data trickles in, the latest published numbers equal one computation over all the data | M9 | `test_sliced_publishing_converges_to_the_full_recompute` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | Contract v2 adds an optional field; v1 and v2 events flow together without quarantine; a v3 event is quarantined | M10 | `test_v2_with_and_without_the_optional_field_is_valid`, `test_mixed_v1_v2_stream_needs_no_quarantine`, `test_a_v3_event_from_a_too_new_producer_is_quarantined` |
 | Incompatible contract versions (remove, retype, new required, optional↔required, narrowed range) are refused with reasons | M10 | `test_incompatible_changes_are_rejected_with_reasons` |
 | The raw table only gains optional columns; type changes (Iceberg) and drops (our policy) are refused | M10 | `test_add_optional_column_is_idempotent_and_refuses_a_clash`, `test_iceberg_itself_rejects_a_type_change_and_our_policy_rejects_a_drop` |
 | Time travel reads an earlier snapshot with its own schema and reproduces the projection as it was then | M10 | `test_time_travel_reads_the_old_schema_and_old_answers` |
 | A replay of the outbox into a separate table equals the main line for every source event, without touching it | M10 | `test_replay_into_a_separate_target_matches_and_leaves_main_untouched`, `test_replay_again_is_a_no_op` |
 
+| Guarantee | Since | Test |
+|---|---|---|
 | Every run reports backlog, throughput, end-to-end latency, event lateness, duplicates, rejects, retries, failures and recoveries; written to `run_metrics`, `metrics.prom` and a JSON event log | M11 | `test_run_report_backlog_latency_lateness_and_counts`, `test_failures_and_recovery_are_logged`, `test_prometheus_file_is_valid_text_format` |
 | Observability is bounded: fixed-bucket histograms, rotated logs (≤ (backups+1) × max_bytes), pruned `run_metrics` | M11 | `test_histogram_is_fixed_size_and_quantiles_are_bucket_bounds`, `test_json_event_log_lines_and_rotation`, `test_run_metrics_table_is_pruned` |
 | Compaction keeps every row; the projector skips balanced compaction pairs and still equals a rebuild; an unbalanced tagged overwrite forces a rebuild | M11 | `test_compaction_keeps_every_row_and_reduces_files`, `test_projector_skips_compaction_pairs_and_stays_correct`, `test_an_unbalanced_tagged_overwrite_still_forces_a_rebuild` |
@@ -179,11 +199,25 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 
 **Known, intended gap:** delivery counts are *understated* by unresolved conflicts, never overstated. In the demo, 239 delivered vs 243 in the source: exactly the 4 truly-delivered packages that are in `CONFLICT`.
 
-**Not guaranteed yet (known gaps):**
-- A crash mid-commit leaves orphan Parquet files (cleaned up in M11).
-- Snapshots and manifests grow with every commit (snapshot expiry in M11).
+| Guarantee | Since | Test |
+|---|---|---|
+| A real process killed (`os._exit` / `SIGKILL`) at any of 10 points (after intent, inside the Iceberg catalog commit, after it, inside the SQLite state transaction, after it, mid-bisection, during recovery, 3 random kills) restarts to: no duplicate `event_id`, nothing missing, nothing invented, no PENDING batch, checkpoint at the end, and the same projection as a run that never crashed | M12 | `test_crash_matrix` (25 child processes) |
+| Dedupe entries are forgotten only when their outbox seq is at or below the checkpoint, so pruning can never cause a duplicate; the old count-based rule provably does | M12 | `test_count_based_pruning_would_duplicate[by_checkpoint]` vs `[by_count_UNSAFE]`, `test_checkpoint_pruning_bounds_the_index_and_keeps_a_margin` |
+| A pre-M12 `state.db` is migrated in place; entries with an unknown seq are never pruned | M12 | `test_pre_m12_state_db_is_migrated_and_unknown_seqs_are_never_pruned` |
 
-**Assumptions:** one machine, one SQLite file, and one consumer process at a time. Durability means "survives a process crash". On macOS, plain `fsync` doesn't flush the drive's cache, so surviving *power loss* would also need `PRAGMA fullfsync=ON` (measured in M12; see failure diary).
+The crash matrix was mutation-checked: making recovery ignore commit evidence turns 4 of 10 cases red, with 18–36 duplicate rows each, **while the projection stays identical**. Duplicates must be checked on the raw table.
+
+## Known limitations
+
+- **Single machine, one consumer process per consumer name.** There's no fencing; two consumers with the same name would corrupt the ledger (recovery refuses contradictory evidence, but can't prevent it).
+- **Durability = survives process and kernel crashes**, tested by the crash matrix. On macOS, plain `fsync` doesn't flush the drive cache. Surviving power loss needs `PRAGMA fullfsync=ON`, measured at **40× slower** per outbox commit (0.1 ms → 4 ms, [benchmarks](docs/benchmarks.md)), and off by default (ADR-019). Power loss can't be tested here.
+- **Maintenance assumes no writer is running.** The orphan safety margin only protects against mistakes.
+- **Human decisions aren't events.** A manual `CONFLICT` resolution would be lost on replay; the fix is a `CONFLICT_RESOLVED` event through the outbox (not built).
+- **Producer clocks are trusted.** `event_time` comes from the producer; clock skew isn't modelled, so a skewed producer can move the M9 watermark.
+- **Commit-evidence lookup is a row scan** (no index on `batch_id`): fine at 10,000 rows (0.16 s), linear in table size.
+- Not **CDC** (we read an outbox table, not the database log), not a Kafka replacement, not distributed exactly-once. See [the PostgreSQL/Debezium/Kafka version](docs/postgres-debezium-kafka.md).
+
+**Assumptions:** one machine, one SQLite file per role, one consumer process at a time.
 
 ## Where things live on disk (M4)
 ```
@@ -195,6 +229,8 @@ data/m08/projections.duckdb                                derived projections (
 data/m09/published_12h.duckdb                              publication log (NOT rebuildable: what was told to whom, when)
 data/m11/logs/events.jsonl[.1-.3]                          JSON event log, rotated (≤ 4 × 200 KB)
 data/m11/metrics.prom                                      Prometheus text exposition of the last run
+data/m12/crash/<case>/                                     one folder per crash case (op.db, state.db, lake/, child.err)
+data/m12/bench/results.json                                raw benchmark numbers behind docs/benchmarks.md
 ```
 
 ## Docs
@@ -206,3 +242,6 @@ data/m11/metrics.prom                                      Prometheus text expos
 - [docs/recovery-runbook.md](docs/recovery-runbook.md): what to do when the pipeline stops or crashes
 - [docs/resume-checklist.md](docs/resume-checklist.md): how to pick the project up after a break
 - [docs/learning-journal.md](docs/learning-journal.md): exercises, questions, and your answers
+- [docs/benchmarks.md](docs/benchmarks.md): measured numbers, including the price of `fullfsync`
+- [docs/demo-script.md](docs/demo-script.md): a 10-minute presentation, step by step
+- [docs/postgres-debezium-kafka.md](docs/postgres-debezium-kafka.md): the same design with production components

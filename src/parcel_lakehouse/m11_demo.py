@@ -126,7 +126,7 @@ def main() -> None:
     orph = mt.remove_orphans(table, older_than=timedelta(0))      # demo: no writer is running
     print(f"  orphans: {orph.deleted} files deleted, {kb(orph.bytes_freed)} freed")
     pruned = mt.prune_seen_events(StateStore(a.out / "state.db"), "raw_ingest", keep_batches=50)
-    print(f"  dedupe index: {pruned} ids older than the last 50 batches forgotten")
+    print(f"  dedupe index: {pruned} ids at or below the checkpoint forgotten (newest 50 batches kept as margin)")
     print(f"  maintenance took {time.perf_counter() - t0:.2f}s; lake now: {lake_disk(a.out)}")
 
     hr("5b) retention decides what can be reclaimed: every kept snapshot pins its files")

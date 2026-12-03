@@ -129,3 +129,14 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Snapshot expiry (M11):** dropping old snapshots from table metadata. It frees disk only together with orphan cleanup.
 - **Orphan file (M11):** a file under the table that no snapshot references. Deleted only after a safety margin.
 - **Retention (M11):** how much history you keep (snapshots, dedupe IDs, logs, runs). It decides both disk use and what you can still answer (time travel, dedupe, audit).
+
+- **Crash matrix (M12):** a test that crashes the system at every interesting point between durable steps, then checks the same invariants after each restart.
+- **`os._exit` vs an exception (M12):** an exception unwinds (runs `finally`, can roll back); `os._exit` ends the process immediately, like `kill -9`. Only the second shows what really reaches disk.
+- **SIGKILL (M12):** the signal a process can't catch or ignore (`kill -9`).
+- **Invariant (M12):** a statement that must be true after any sequence of events, e.g. "no `event_id` appears twice in the raw table".
+- **Mutation testing (M7–M12):** break the code on purpose and check that some test fails. A test suite that stays green against a real bug isn't testing that behaviour.
+- **`F_FULLFSYNC` / `PRAGMA fullfsync` (M12):** on macOS, asks the drive itself to flush its cache to stable storage. Plain `fsync` there only hands data to the drive.
+- **Log-based CDC (M12 comparison):** reading changes from the database's own write-ahead log (PostgreSQL WAL via a replication slot), instead of polling a table.
+- **Replication slot (M12 comparison):** PostgreSQL's bookmark for a CDC reader. WAL is kept until the reader confirms it, so a forgotten slot fills the disk.
+- **Consumer lag (M12 comparison):** Kafka's name for the backlog: messages after a consumer group's committed offset.
+- **Fencing (M12 comparison):** stopping an old, presumed-dead instance from writing after a new one has taken over (epochs, generation IDs). This project has none; it assumes one consumer process per name.

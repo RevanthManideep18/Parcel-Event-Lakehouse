@@ -201,7 +201,7 @@ A larger allowance means fewer corrections but later final numbers. 12 h covers 
 - **compact** each day with ≥ 4 files into one, via `overwrite()`. PyIceberg 0.12 has no rewrite action, so this is a DELETE plus an APPEND in one commit, tagged `pel.maintenance=compaction` and verified to keep the same event IDs.
 - **expire** snapshots beyond `keep_last`, but never at or after the oldest consumer position (`protect`).
 - **remove_orphans**: delete files no remaining snapshot references, older than a safety margin.
-- **prune_seen_events**: keep a window of recent batches in the dedupe index.
+- **prune_seen_events**: keep a window of recent batches in the dedupe index. *(Superseded by ADR-017: unsafe.)*
 
 **Why:**
 - *Expiry alone frees nothing:* PyIceberg removes snapshots from metadata but deletes **no files**. Compaction alone *adds* files. Only all three together shrink the disk.
@@ -219,3 +219,30 @@ A larger allowance means fewer corrections but later final numbers. 12 h covers 
 - Every kept snapshot is time travel you can afford. `keep_last=1` gives up snapshot time travel (commit evidence still works through the `batch_id` column).
 - The dedupe window must exceed the longest replay overlap (M6 checkpoint lag, 1,719 rows in the demo).
 - Maintenance assumes no concurrent writer; the orphan safety margin protects in-progress commits if that is ever violated.
+
+## ADR-017: Prune the dedupe index by checkpoint, not by count (M12)
+**Context:** M11 kept "the last 50 batches" of `seen_events`. Your M11 Q2 answer asked whether the lag (outbox positions) and the window (batches of written IDs) even count the same thing. They don't, and neither is the safety condition.
+
+**Decision:** store each seen event's `outbox_seq` (also in `batch_planned_rows`, so recovery keeps it). `prune_seen_events` deletes only entries with `outbox_seq ≤ checkpoint`; `keep_batches` is an optional extra margin, never the rule. Existing files are migrated add-only; entries with an unknown seq are never pruned.
+
+**Why it's safe:** a restart re-delivers only seqs above the checkpoint, and the `ProgressTracker` passes a seq only after **every** delivery made from it (duplicates included) is handled. So an entry at or below the checkpoint can never be looked up again by this consumer.
+
+**Proof:** `test_count_based_pruning_would_duplicate`. With late events holding the checkpoint back, a crash, then the count rule, the restart writes duplicate rows into Iceberg. With the checkpoint rule, none.
+
+**Consequence:** after a run that finishes cleanly, the whole index can go (the demo forgets all 4,040 entries). Its size is bounded by what's *in flight*, not by history. A deliberate re-read from seq 0 into the **same** table is now guaranteed to duplicate, so replays must go to a separate target (M10's `replay_into`).
+
+## ADR-018: Crash tests kill real processes (M12)
+**Context:** M6/M7 crash tests raised exceptions inside one Python process. An exception runs `finally` blocks, unwinds open transactions and keeps the interpreter's state; a real crash does none of that.
+
+**Decision:** `crashtest.py` runs the pipeline in a **child process** that dies by `os._exit(137)` at named points: monkeypatched hooks around `begin_batch`, the catalog's `commit_table` (before and after), `_set_checkpoint` (inside the SQLite transaction), `finish_batch`, and the first bisection part. Three more cases are killed by the parent with a real `SIGKILL` once the ledger reaches a batch. A fresh child restarts on the same files. The parent checks five invariants (no duplicate, no loss, nothing invented, settled progress, same projection as an uncrashed run) and reports orphans.
+
+**Why:** it tests what the OS and SQLite actually leave on disk. It also found something the in-process tests couldn't show: SQLite's rollback of a half-done transaction on the next open (`mid_state_txn`).
+
+**Limits:** it can't simulate power loss (fsync semantics), a full disk, or two concurrent consumers. Kill points are chosen by us, plus 3 timed kills; it isn't exhaustive. Runs 4 children at a time (about 133 MB each), about 10 s.
+
+## ADR-019: Keep `synchronous=FULL` without `fullfsync` (M12)
+**Measured:** OFF 17,303 / NORMAL 14,520 / FULL 10,162 / FULL + `fullfsync` **250** commits per second on this Mac (median of 3 × 1,000).
+
+**Decision:** keep FULL without `fullfsync` for this project, and document it. The guarantee we test is "survives process and kernel crashes". Power-loss durability can't be tested on a laptop, and paying 40× for an untested claim teaches the wrong habit.
+
+**In production on macOS:** turn `fullfsync` on, and group several changes into one transaction if the 4 ms per commit is too slow. On Linux, plain `fsync` already reaches stable storage on most drives.

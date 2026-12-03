@@ -206,4 +206,28 @@ Your override point is the deepest one: **if a decision is not in the log, a rep
   - So pruning should follow the checkpoint, not a count. That's an M12 hardening item: record each batch's max outbox seq and prune batches whose max seq ≤ checkpoint.
   - The concrete failure: a replayed event that was already in Iceberg is appended again. The raw table then has two rows with one `event_id`. Projections hide this (identical content collapses into one version), but row counts, `compare_raw` and the "one row per event" invariant break.
 
+## M12: Hardening and delivery
+
+**Exercise:** run `.venv/bin/python -m parcel_lakehouse.crashtest`, then look inside `data/m12/crash/inside_iceberg_commit/lake/warehouse/parcel/raw_events/`. Find the files no snapshot references: `maintenance.remove_orphans(table, older_than=timedelta(0), dry_run=True)` counts them. Which files are they (Parquet, manifest, manifest list), and why did the crash leave exactly those? Then plug in your charger and run `caffeinate -i -s .venv/bin/python -m parcel_lakehouse.bench`. Does the `fullfsync` row change on AC power?
+
+**Q1:** The crash matrix passes 10/10, and a mutation proved it can fail. Name one kind of failure it **cannot** find, explain why the design of the test can't see it, and describe how you would test for it.
+
+**Q2:** Throughput tracks Iceberg commits, not rows (batch 100 → 2,000 was 6.7× faster). The business asks: "a delivery scan must be visible in the lake within 5 seconds", at a peak of 10,000 events per hour. Choose `batch_size` and `batch_max_wait_s`. Estimate how many snapshots per day that produces, and say what maintenance then has to do and how often.
+
+**Your answers (summary):** Q1: two writers racing on shared metadata (a manifest) would lose updates, and a one-writer-at-a-time crash matrix can't see it. Test it with two subprocesses ingesting at once, then check both outputs are present. (The answer cited files from a different project's checkout, not this one.) Q2: `batch_size=1000`, `batch_max_wait_s=4`. At about 2.8 events/s the timer flushes, giving about 900 snapshots/hour, 21,600/day. Compact hourly; expire and remove orphans daily.
+
+**Mentor notes:**
+- **Q1, right category, wrong layer.**
+  - Iceberg already guards its own metadata. PyIceberg's `SqlCatalog.commit_table` swaps the pointer only `WHERE metadata_location = <the one I read>`, and otherwise raises `CommitFailedException("Table has been updated by another process")`. That's optimistic concurrency, so a lost manifest update can't happen there.
+  - The real race is in **our** state: two consumers with the same name.
+    - Both resume from the same checkpoint and read the same outbox rows.
+    - Both run `lookup()` before either runs `finish_batch()`, so both see every ID as new.
+    - Both commit to Iceberg; the second commit just retries on top of the first. Result: duplicates, and two ledgers disagreeing about batch numbers.
+  - **Why the matrix can't see it:** each case has exactly one live writer by construction (crash, *then* restart).
+  - **Test:** start two children with the same consumer name on the same files and assert that one is refused. Today it wouldn't be.
+  - **Fix:** a lease or epoch row in `state.db`, taken with `BEGIN IMMEDIATE` at start and checked inside every `finish_batch` transaction (fencing). The README lists this as a known limitation.
+- **Q2, the arithmetic is right.** 3,600 / 4 = 900 commits/hour, so about 21,600/day at continuous peak, with about 11 events per commit; `batch_size` never matters. Three corrections:
+  1. **The latency budget has another term:** in watch mode the producer polls the outbox every `poll_interval_s` (0.2 s by default). Worst case ≈ poll interval + max wait + commit time (≤ 0.05 s measured). So 4 s works; 4.5 s would be cutting it close.
+  2. **Daily expiry is too slow at this cadence.** Every commit rewrites `metadata.json`, and that file lists every live snapshot. With 21,600 snapshots by the end of the day, each commit writes a bigger file than the last, so commit cost grows during the day. Expire **hourly** too, protecting the projector's position. That also keeps the incremental projector's lineage walk short.
+  3. **Compaction is a commit too.** It races with the writer, so either pause ingest during compaction or rely on the catalog's conflict check plus a retry. And the orphan safety margin must be longer than any in-progress commit (hours, not seconds).
 

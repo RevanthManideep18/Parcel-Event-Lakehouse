@@ -11,7 +11,8 @@
                        and that are older than a safety margin (a file younger than that may
                        belong to a commit that is still in progress).
 
-Plus prune_seen_events(): the dedupe index needs a retention window too.
+Plus prune_seen_events(): the dedupe index needs retention too -- bounded by the
+checkpoint, not by a batch count (M12).
 
 Assumption (documented in ADR-016): maintenance runs when no writer is running.
 """
@@ -149,12 +150,34 @@ def remove_orphans(table: Table, older_than: timedelta = timedelta(hours=1),
     return rep
 
 
-def prune_seen_events(state, consumer: str, keep_batches: int) -> int:
-    """Forget dedupe ids from batches older than the last `keep_batches`. A duplicate that
-    arrives later than that would be written again: the window must exceed the longest
-    replay overlap (checkpoint lag, M6)."""
+def prune_seen_events(state, consumer: str, keep_batches: int = 0) -> int:
+    """Forget dedupe ids that no restart can ever re-deliver.
+
+    The rule (M12): a restart replays only outbox seqs ABOVE the checkpoint, and the
+    checkpoint only passes a seq once every delivery made from it is handled.  So an entry
+    with outbox_seq <= checkpoint is dead weight, and an entry above it must stay -- no
+    matter how many batches ago it was written.
+
+    M11 pruned by batch COUNT ("keep the last 50 batches").  That is unsafe: while a late
+    event holds the checkpoint back, any number of batches can be written above it; forget
+    their ids and the next restart appends them to the lake a second time
+    (test_m12_hardening::test_count_based_pruning_would_duplicate).
+
+    keep_batches > 0 keeps the most recent batches as well (extra margin, never the rule).
+    Rows with an unknown seq (written before M12) are never pruned.
+    """
+    cp = state.load_checkpoint(consumer)
+    with state._lock:
+        cur = state._conn.execute(
+            "DELETE FROM seen_events WHERE consumer = ? AND outbox_seq IS NOT NULL"
+            " AND outbox_seq <= ? AND batch_no <= ?",
+            (consumer, cp.last_outbox_seq, cp.last_batch_no - keep_batches))
+        return cur.rowcount
+
+
+def prune_seen_events_by_count_UNSAFE(state, consumer: str, keep_batches: int) -> int:
+    """The M11 rule, kept only so a test can demonstrate why it is wrong."""
     last = state.load_checkpoint(consumer).last_batch_no
     with state._lock:
-        cur = state._conn.execute("DELETE FROM seen_events WHERE consumer = ? AND batch_no <= ?",
-                                  (consumer, last - keep_batches))
-        return cur.rowcount
+        return state._conn.execute("DELETE FROM seen_events WHERE consumer = ? AND batch_no <= ?",
+                                   (consumer, last - keep_batches)).rowcount
