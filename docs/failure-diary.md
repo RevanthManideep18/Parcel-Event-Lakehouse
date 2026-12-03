@@ -145,3 +145,22 @@ Real and simulated failures: what happened, why, and what changed.
 ## 2026-12-02 — M10: two test/demo bugs found before they misled anyone
 - A test named temp databases with `id(cfg)`. Python reuses object IDs, so two runs wrote into the **same** file (`UNIQUE constraint failed`, flaky). Fixed with explicit names.
 - The demo printed "main table snapshot unchanged: True" by comparing main with the *replay* table, which is trivially true. Fixed to compare main's snapshot before and after the replay.
+
+## 2026-12-02 — M11: 183 files left after "maintenance" for 4 data files
+- **What:** after compact + expire(`keep_last=5`) + orphan cleanup, the table folder still had 82 Parquet and 84 manifest files.
+- **Why:** the 4 older snapshots kept by `keep_last=5` were taken *before* some days were compacted, so they still reference the small files (98 data files referenced by *any* snapshot vs 4 by the current one). Correct behaviour: those snapshots must stay readable.
+- **Measured:** `keep_last=1` then orphan cleanup took the folder to 21 files / 1,184 KB.
+- **Lesson:** retention, not compaction, decides how much disk you get back.
+
+## 2026-12-02 — M11: my own wiring mistakes, caught before commit
+- The first `batch_committed` log field `commit_ms` measured the time *since* the commit, not the sink write. Replaced by `sink_write_ms`.
+- A leftover placeholder loop referenced a non-existent attribute. All 157 tests passed anyway, because the code path built a mapping that was never read. Lesson: green tests don't prove dead code is harmless; reading the diff does.
+- The demo's run helper used the pipeline's in-memory quarantine, then queried `state.db` for a `quarantine` table that didn't exist (`no such table`). Now it passes a `SqliteQuarantine`.
+
+## 2026-12-02 — M11: tests that didn't test what they claimed
+- The log-rotation test never rotated: 1,000 events produce about 10 KB, under its 50 KB limit. The test now uses a 3 KB limit and asserts that it rotated.
+- It then read the rotated files in name order (`events.jsonl`, `.1`, `.2`), which puts the *newest* first. They are now read oldest-first.
+- An expiry test expected 30 new rows but got 31, because the default transport invented one conflict copy. It now uses a transport with no conflicts.
+
+## 2026-12-02 — M11: 1,106 s wall time for 19 s of CPU
+- `caffeinate -i` only prevents *idle* sleep. The power log shows `Entering Sleep state due to 'Maintenance Sleep'` on battery. Use `caffeinate -i -s` (and AC power) for long runs. Benchmark with CPU time or `time.perf_counter()` around the work, never the outer wall clock.

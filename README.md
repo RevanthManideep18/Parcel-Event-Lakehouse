@@ -81,7 +81,7 @@ SQLite and Iceberg are **two separate systems with no shared transaction**. Mile
 | 8 | **DuckDB current-status projection** | ordering by entity version, equal versions, conflicting payloads, determinism | ✅ |
 | 9 | **Event-time windows + late corrections** | event vs ingestion time, watermarks, lateness allowance, provisional results, recomputation | ✅ |
 | 10 | **Schema evolution, time travel, replay** | optional fields, rejecting incompatible changes, snapshot reads, replay vs incremental | ✅ |
-| 11 | Observability + bounded resources | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ⬜ |
+| 11 | **Observability + bounded resources** | backlog, throughput, delay, duplicates, rejects, failures, recovery; snapshot expiry, compaction | ✅ |
 | 12 | Hardening & delivery | crash-test matrix, benchmarks, runbook, demo script, the PostgreSQL/Debezium/Kafka version | ⬜ |
 
 ## Run it
@@ -99,6 +99,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m parcel_lakehouse.m08_demo   # M8: projections vs the system of record, determinism, incremental vs rebuild
 caffeinate -i .venv/bin/python -m parcel_lakehouse.m09_demo   # M9: daily windows published while data trickles in; restatements
 caffeinate -i .venv/bin/python -m parcel_lakehouse.m10_demo   # M10: v1->v2 upgrade, rejected changes, time travel, replay vs incremental
+caffeinate -i -s .venv/bin/python -m parcel_lakehouse.m11_demo   # M11: metrics/logs/health at 10k events; compaction, expiry, orphans
 ```
 
 ## Guarantees and assumptions
@@ -170,6 +171,12 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 | Time travel reads an earlier snapshot with its own schema and reproduces the projection as it was then | M10 | `test_time_travel_reads_the_old_schema_and_old_answers` |
 | A replay of the outbox into a separate table equals the main line for every source event, without touching it | M10 | `test_replay_into_a_separate_target_matches_and_leaves_main_untouched`, `test_replay_again_is_a_no_op` |
 
+| Every run reports backlog, throughput, end-to-end latency, event lateness, duplicates, rejects, retries, failures and recoveries; written to `run_metrics`, `metrics.prom` and a JSON event log | M11 | `test_run_report_backlog_latency_lateness_and_counts`, `test_failures_and_recovery_are_logged`, `test_prometheus_file_is_valid_text_format` |
+| Observability is bounded: fixed-bucket histograms, rotated logs (≤ (backups+1) × max_bytes), pruned `run_metrics` | M11 | `test_histogram_is_fixed_size_and_quantiles_are_bucket_bounds`, `test_json_event_log_lines_and_rotation`, `test_run_metrics_table_is_pruned` |
+| Compaction keeps every row; the projector skips balanced compaction pairs and still equals a rebuild; an unbalanced tagged overwrite forces a rebuild | M11 | `test_compaction_keeps_every_row_and_reduces_files`, `test_projector_skips_compaction_pairs_and_stays_correct`, `test_an_unbalanced_tagged_overwrite_still_forces_a_rebuild` |
+| Expiry never removes a snapshot a consumer still needs; orphan cleanup deletes only unreferenced files older than a safety margin | M11 | `test_expiry_protects_the_consumer_position`, `test_orphan_cleanup_frees_disk_but_keeps_the_table_whole` |
+| 10,000 events (the cap) leave no in-flight state; the queue stays within its bound | M11 | `test_ten_thousand_events_leave_no_in_flight_state` |
+
 **Known, intended gap:** delivery counts are *understated* by unresolved conflicts, never overstated. In the demo, 239 delivered vs 243 in the source: exactly the 4 truly-delivered packages that are in `CONFLICT`.
 
 **Not guaranteed yet (known gaps):**
@@ -186,6 +193,8 @@ data/m04/lake/warehouse/parcel/raw_events/data/event_day=YYYY-MM-DD/*.parquet
 data/m06/state.db                                          pipeline state (SQLite): quarantine, checkpoints, seen_events, batch ledger
 data/m08/projections.duckdb                                derived projections (rebuildable from the raw table)
 data/m09/published_12h.duckdb                              publication log (NOT rebuildable: what was told to whom, when)
+data/m11/logs/events.jsonl[.1-.3]                          JSON event log, rotated (≤ 4 × 200 KB)
+data/m11/metrics.prom                                      Prometheus text exposition of the last run
 ```
 
 ## Docs

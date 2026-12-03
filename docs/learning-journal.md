@@ -185,3 +185,25 @@ The same change breaks the same data at different times depending on the path.
 
 Your override point is the deepest one: **if a decision is not in the log, a replay can't reproduce it.** The design lesson is to record human decisions *as events* too, for example a `CONFLICT_RESOLVED` event in the source log, so that every replay applies them the same way. Today this project has no such event, so a replay could never be more right than the source, and a manual fix in the main line would be lost on replay. That's a real gap, worth noting for M12.
 
+## M11: Observability + bounded resources
+
+**Exercise:** open the last run's metrics: `sqlite3 data/m11/state.db "SELECT run_id, json_extract(report,'$.stop_reason'), json_extract(report,'$.backlog_end'), json_extract(report,'$.e2e_latency_p95_s') FROM run_metrics;"`. Then count event kinds in the log: `.venv/bin/python -c "import json,collections; print(collections.Counter(json.loads(l)['event'] for l in open('data/m11/logs/events.jsonl')))"`. Which single metric would have told you, without reading any code, that run 1 crashed and run 2 recovered?
+
+**Q1:** Snapshot expiry in PyIceberg deleted no files, and `keep_last=5` still left 98 small files pinned after compaction. Explain why "compact, then expire, then remove orphans" must happen in that order, and what you give up by choosing `keep_last=1`.
+
+**Q2:** Run 2's `max_checkpoint_lag` was 1,719 rows, and the dedupe index was pruned to the last 50 batches (5,000 deliveries). Is that window safe? Describe the exact failure that would happen if the window were *smaller* than the checkpoint lag, in terms of what a restart re-delivers.
+
+**Your answers (summary):** Q1: compaction makes the small files unreferenced by the *current* snapshot, expiry drops the old snapshots that still reference them, and only then can orphan cleanup delete them. `keep_last=1` gives up rollback, time travel and the ability to reproduce past table states. Q2: 5,000 > 1,719 leaves about 2.9× headroom, *if both numbers count the same thing*. A window smaller than the lag lets re-delivered IDs miss the index and get written again.
+
+**Mentor notes:**
+- Q1 is right. Two additions:
+  - Orphan removal *before* expiry isn't dangerous, just useless. The dangerous mistake is a safety margin that's too small while a writer is running.
+  - In this project, `keep_last=1` also gives up M10's per-snapshot schema time travel and the `evidence_snapshots` path. Commit evidence survives only because `batch_id` is a column.
+- Q2: your "if they count the same thing" caveat is the key point, and they don't:
+  - The lag is counted in **outbox positions**.
+  - The window is counted in **batches** of *written* event IDs: about 95 per batch here, because duplicates and rejects aren't stored. So it holds about 4,500 IDs, not 5,000, and my question's "5,000 deliveries" was loose.
+  - Neither number is the real safety condition. A batch is safe to forget only when **every event in it has an outbox seq at or below the checkpoint**, because a restart replays only seq > checkpoint.
+  - So pruning should follow the checkpoint, not a count. That's an M12 hardening item: record each batch's max outbox seq and prune batches whose max seq ≤ checkpoint.
+  - The concrete failure: a replayed event that was already in Iceberg is appended again. The raw table then has two rows with one `event_id`. Projections hide this (identical content collapses into one version), but row counts, `compare_raw` and the "one row per event" invariant break.
+
+

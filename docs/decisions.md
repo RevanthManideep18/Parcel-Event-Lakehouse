@@ -186,3 +186,36 @@ A larger allowance means fewer corrections but later final numbers. 12 h covers 
 **Measured (demo):** a replay of 2,000 events takes 0.22 s. It matches the main line for all 2,000 source events, invents 0 rows (main has 21 transport conflict copies), and **resolves all 5 CONFLICT packages** to the source's truth.
 
 **Not built:** switching readers to the replayed table (a catalog-level rename or a view); per-field defaults for new optional fields; rename support (would need readers that use Iceberg field IDs).
+
+## ADR-016: Bounded observability, and maintenance as three jobs run together (M11)
+**Decision (observability):**
+- `Metrics.report()` gives one flat dict per run. It is persisted in `state.db.run_metrics` (last 500 runs), exported as `metrics.prom` (Prometheus text, written atomically), and emitted as JSON lines in a rotating log (`run_started`, `batch_committed`, `sink_retry`, `poison_quarantined`, `consumer_failed`, `run_finished`).
+- Latency and lateness are **fixed-bucket histograms**, so memory doesn't grow with event count; quantiles are bucket upper bounds.
+- Definitions:
+  - **backlog** = outbox rows after the checkpoint.
+  - **e2e latency** = lake commit time − outbox `created_at`. This uses real clocks, so it is meaningful even with fictional event times.
+  - **event lateness** = newest event time seen − this event's time.
+- `health()` turns a report into OK / WARN / CRIT per check.
+
+**Decision (disk):**
+- **compact** each day with ≥ 4 files into one, via `overwrite()`. PyIceberg 0.12 has no rewrite action, so this is a DELETE plus an APPEND in one commit, tagged `pel.maintenance=compaction` and verified to keep the same event IDs.
+- **expire** snapshots beyond `keep_last`, but never at or after the oldest consumer position (`protect`).
+- **remove_orphans**: delete files no remaining snapshot references, older than a safety margin.
+- **prune_seen_events**: keep a window of recent batches in the dedupe index.
+
+**Why:**
+- *Expiry alone frees nothing:* PyIceberg removes snapshots from metadata but deletes **no files**. Compaction alone *adds* files. Only all three together shrink the disk.
+- *Retention respects consumers*, like Kafka retention vs consumer lag. Expiring the projector's last snapshot breaks its lineage and forces a rebuild (tested).
+- *Recognise maintenance, don't trust it blindly:* the projector skips a compaction pair only if `deleted-records == added-records`; otherwise it rebuilds.
+
+**Measured (demo, 10,000 events at 100 per batch):**
+- **Before:** 407 files, 3,039 KB, 119 snapshots.
+- **After `keep_last=5`:** 183 files, 2,192 KB. The 4 older kept snapshots still pin 98 small data files.
+- **After `keep_last=1`:** 21 files, 1,184 KB.
+- **Six cycles of +800 events:** without maintenance 66 → 336 files (392 → 2,463 KB); with maintenance 54 → 62 files (402 → 576 KB). The remaining growth is the data itself.
+- **Run:** about 2,600 deliveries/s including Iceberg commits; peak RSS 155 MB.
+
+**Trade-offs:**
+- Every kept snapshot is time travel you can afford. `keep_last=1` gives up snapshot time travel (commit evidence still works through the `batch_id` column).
+- The dedupe window must exceed the longest replay overlap (M6 checkpoint lag, 1,719 rows in the demo).
+- Maintenance assumes no concurrent writer; the orphan safety margin protects in-progress commits if that is ever violated.

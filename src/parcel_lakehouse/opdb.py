@@ -279,17 +279,26 @@ def iter_outbox_events(conn: sqlite3.Connection, after_seq: int = 0, limit: int 
         yield d
 
 
-def read_outbox_page(conn: sqlite3.Connection, after_seq: int, limit: int) -> list[tuple[int, dict]]:
-    """One page of (outbox_seq, event) after `after_seq`.  The relay pages so memory stays bounded."""
+def read_outbox_page(conn: sqlite3.Connection, after_seq: int, limit: int) -> list[tuple[int, dict, str]]:
+    """One page of (outbox_seq, event, created_at) after `after_seq`. Paged: bounded memory.
+    created_at is TRANSPORT metadata (when the source committed it), used for latency."""
     rows = conn.execute(
         "SELECT outbox_seq, event_id, package_id, entity_version, event_time, event_type,"
-        " schema_version, payload FROM outbox WHERE outbox_seq > ? ORDER BY outbox_seq LIMIT ?",
+        " schema_version, payload, created_at FROM outbox WHERE outbox_seq > ?"
+        " ORDER BY outbox_seq LIMIT ?",
         (after_seq, limit),
     ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
-        seq = d.pop("outbox_seq")
+        seq, created = d.pop("outbox_seq"), d.pop("created_at")
         d["payload"] = json.loads(d["payload"])
-        out.append((seq, d))
+        out.append((seq, d, created))
     return out
+
+
+def backlog(conn: sqlite3.Connection, after_seq: int) -> tuple[int, str | None]:
+    """(rows after the checkpoint, created_at of the oldest of them)."""
+    r = conn.execute("SELECT count(*), min(created_at) FROM outbox WHERE outbox_seq > ?",
+                     (after_seq,)).fetchone()
+    return r[0], r[1]

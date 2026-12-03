@@ -116,3 +116,16 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Time travel (M10):** reading a table as of an earlier snapshot or timestamp, with that snapshot's schema.
 - **Replay / backfill (M10):** re-processing the whole history from the durable log.
 - **Blue/green (M10):** build the new version beside the old one, compare, then switch readers. The old one stays untouched until then.
+
+- **Observability (M11):** being able to tell from the outside what the system is doing and why: logs, metrics, health checks.
+- **Structured (JSON) logging (M11):** each log line is a JSON object with named fields, so it can be filtered and counted by machines.
+- **Log rotation (M11):** start a new file at a size limit and keep only N old ones, so logs can't fill the disk.
+- **Histogram with fixed buckets (M11):** count observations per range (≤ 0.1 s, ≤ 0.25 s …). Memory stays constant; quantiles are approximate (bucket bounds). Prometheus uses the same idea.
+- **Prometheus text format (M11):** a plain-text `name value` format that monitoring systems scrape. Ours is written to a file, since there's no server.
+- **Backlog / consumer lag (M11):** work that exists at the source but isn't safely processed yet (rows after the checkpoint).
+- **End-to-end latency (M11):** time from the source commit to the lake commit for one event.
+- **Health check (M11):** a rule that turns a metric into OK / WARN / CRIT.
+- **Compaction (M11):** rewriting many small files into fewer large ones, with the same rows.
+- **Snapshot expiry (M11):** dropping old snapshots from table metadata. It frees disk only together with orphan cleanup.
+- **Orphan file (M11):** a file under the table that no snapshot references. Deleted only after a safety margin.
+- **Retention (M11):** how much history you keep (snapshots, dedupe IDs, logs, runs). It decides both disk use and what you can still answer (time travel, dedupe, audit).

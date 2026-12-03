@@ -224,10 +224,18 @@ class Projector:
             return stats
         self.con.execute("BEGIN")
         try:
-            for snap in new:
+            skip: set[int] = set()
+            for i, snap in enumerate(new):
+                if snap.snapshot_id in skip:
+                    stats["snapshots"] += 1
+                    continue
                 op = snap.summary.operation
                 if op == Operation.REPLACE:
-                    continue        # compaction rewrote files; no new logical rows (M11)
+                    continue        # a true rewrite: no new logical rows
+                if op == Operation.DELETE and self._is_compaction_pair(snap, new[i + 1:i + 2]):
+                    skip.add(new[i + 1].snapshot_id)   # DELETE + APPEND of the same rows (M11)
+                    stats["snapshots"] += 1
+                    continue
                 if op != Operation.APPEND:
                     raise NeedsRebuild(f"snapshot {snap.snapshot_id} is a {op.value}")
                 files = self._added_files(snap)
@@ -248,6 +256,19 @@ class Projector:
             self.con.execute("ROLLBACK")
             raise
         return stats
+
+    @staticmethod
+    def _is_compaction_pair(delete_snap, following) -> bool:
+        """M11 compaction = overwrite(): a DELETE then an APPEND in one commit, both tagged.
+        Skip them only if the row counts balance; anything else is a real change."""
+        if not following:
+            return False
+        app = following[0]
+        dp, ap = delete_snap.summary.additional_properties, app.summary.additional_properties
+        return (dp.get("pel.maintenance") == "compaction" == ap.get("pel.maintenance")
+                and app.summary.operation == Operation.APPEND
+                and app.parent_snapshot_id == delete_snap.snapshot_id
+                and dp.get("deleted-records") == ap.get("added-records"))
 
     def rebuild(self, snapshot_id: int | None = None) -> dict:
         """The reference path: throw everything away and recompute from the CURRENT snapshot,

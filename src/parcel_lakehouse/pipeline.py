@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import datetime, timezone
 import logging
 import queue
 import random
@@ -57,6 +58,7 @@ from pathlib import Path
 from typing import Protocol
 
 from parcel_lakehouse import chaos, contract, opdb
+from parcel_lakehouse import observability as obs
 from parcel_lakehouse.quarantine import (CONTRACT, DUPLICATE_CONFLICT, SINK_REJECTED,
                                          MemoryQuarantine, QuarantineItem)
 from parcel_lakehouse.recovery import Resolution, recover
@@ -74,6 +76,7 @@ class Envelope:
     offset). The consumer may use outbox_seq for progress, never to judge content."""
     raw: str
     outbox_seq: int
+    created_at: str | None = None      # when the source committed it (latency, M11)
 
 
 class Sink(Protocol):
@@ -123,6 +126,38 @@ class Metrics:
     checkpoints_saved: int = 0
     first_batch_no: int = 0
     recovered: list = field(default_factory=list)
+    backlog_start: int = 0
+    backlog_end: int = 0
+    backlog_age_end_s: float | None = None
+    max_checkpoint_lag: int = 0                 # rows read but not yet safe to checkpoint
+    retries_exhausted: int = 0
+    e2e_latency: obs.Histogram = field(default_factory=obs.latency_histogram)
+    event_lateness: obs.Histogram = field(default_factory=obs.lateness_histogram)
+    sink_commit: obs.Histogram = field(default_factory=obs.batch_histogram)
+    _max_event_time: str = ""
+
+    def report(self) -> dict:
+        """Flat, JSON-friendly summary of one run (what goes to run_metrics and metrics.prom)."""
+        lat, late = self.e2e_latency.summary(), self.event_lateness.summary()
+        return {
+            "stop_reason": self.stop_reason, "seconds": round(self.seconds, 3),
+            "outbox_rows_read": self.outbox_rows_read, "deliveries_consumed": self.deliveries_consumed,
+            "throughput_per_s": round(self.deliveries_per_s, 1), "rows_written": self.valid,
+            "duplicates_dropped": self.duplicates_dropped, "rejected": self.rejected,
+            "rejected_by_code": dict(self.rejected_by_code),
+            "quarantined_contract": self.quarantined_contract, "quarantined_sink": self.quarantined_sink,
+            "duplicate_conflicts": self.duplicate_conflicts, "sink_retries": self.sink_retries,
+            "sink_splits": self.sink_splits, "batches": self.batches,
+            "recovered_batches": len(self.recovered),
+            "recoveries": [(r.batch_id, r.status) for r in self.recovered],
+            "backlog_start": self.backlog_start, "backlog_end": self.backlog_end,
+            "backlog_age_end_s": self.backlog_age_end_s, "checkpoint_seq": self.checkpoint_seq,
+            "max_checkpoint_lag": self.max_checkpoint_lag, "max_queue_depth": self.max_queue_depth,
+            "producer_blocked_s": round(self.producer_blocked_s, 3),
+            "e2e_latency_p50_s": lat["p50"], "e2e_latency_p95_s": lat["p95"],
+            "event_lateness_p95_h": late["p95"], "event_lateness_max_h": late["max"],
+            "sink_commit_p95_s": self.sink_commit.summary()["p95"],
+        }
     batches: int = 0
     max_batch_len: int = 0
     max_queue_depth: int = 0
@@ -178,6 +213,9 @@ class Pipeline:
         if self.state:
             self._recover_before_start()
         self._check_checkpoint_vs_source()
+        m.backlog_start = self._backlog()[0]
+        obs.emit("run_started", consumer=self.consumer, resumed_from_seq=m.resumed_from_seq,
+                 backlog=m.backlog_start, recovered=[(r.batch_id, r.status) for r in m.recovered])
         threads = [threading.Thread(target=self._produce, name="producer"),
                    threading.Thread(target=self._consume, name="consumer")]
         for t in threads:
@@ -193,9 +231,26 @@ class Pipeline:
             for t in threads:
                 t.join()
         m.finished_at = time.monotonic()
+        try:
+            m.backlog_end, oldest = self._backlog(after=m.checkpoint_seq)
+            if oldest:
+                m.backlog_age_end_s = round(
+                    (datetime.now(timezone.utc) - datetime.fromisoformat(oldest)).total_seconds(), 3)
+        except Exception:  # noqa: BLE001 — metrics must never hide the real outcome
+            pass
+        obs.emit("run_finished", logging.ERROR if self._errors else logging.INFO,
+                 consumer=self.consumer, **{k: v for k, v in m.report().items()
+                                             if k not in ("rejected_by_code",)})
         if self._errors:
             raise self._errors[0]
         return m
+
+    def _backlog(self, after: int | None = None) -> tuple[int, str | None]:
+        c = opdb.connect(self.db_path)
+        try:
+            return opdb.backlog(c, self.metrics.resumed_from_seq if after is None else after)
+        finally:
+            c.close()
 
     def _recover_before_start(self) -> None:
         """Settle PENDING batches from commit evidence, THEN load the (maybe moved) checkpoint."""
@@ -232,7 +287,7 @@ class Pipeline:
         self._stop.set()
 
     # ------------------------------------------------------------ producer side
-    def _outbox_stream(self, seq_by_pos: dict[int, int]):
+    def _outbox_stream(self, seq_by_pos: dict[int, tuple[int, str]]):
         """Lazily page through the outbox.  Runs inside the producer thread, so the
         SQLite connection is created and used by one thread only.  Records which outbox
         seq each stream position came from (the transport only knows positions)."""
@@ -244,17 +299,17 @@ class Pipeline:
             while not (self._stop.is_set() or self._abort.is_set()):
                 page = opdb.read_outbox_page(conn, m.last_outbox_seq, cfg.page_size)
                 if cfg.max_outbox_seq is not None:
-                    cut = [(sq, e) for sq, e in page if sq <= cfg.max_outbox_seq]
+                    cut = [row for row in page if row[0] <= cfg.max_outbox_seq]
                     if len(cut) < len(page) or not cut:
                         page, beyond = cut, True
                     else:
                         beyond = False
                 else:
                     beyond = False
-                for seq, ev in page:
+                for seq, ev, created in page:
                     m.last_outbox_seq = seq
                     m.outbox_rows_read += 1
-                    seq_by_pos[pos] = seq
+                    seq_by_pos[pos] = (seq, created)
                     pos += 1
                     yield ev
                 if beyond:
@@ -295,17 +350,18 @@ class Pipeline:
             m.producer_blocked_s += time.monotonic() - t0
 
     def _produce(self) -> None:
-        seq_by_pos: dict[int, int] = {}     # stream position -> outbox seq (in-flight only)
+        seq_by_pos: dict[int, tuple[int, str]] = {}  # stream position -> (outbox seq, created_at)
         left_by_pos: dict[int, int] = {}    # deliveries still to emit per position
 
         def on_schedule(pos: int, copies: int) -> None:
             left_by_pos[pos] = copies
-            self._tracker.register(seq_by_pos[pos], copies)
+            self._tracker.register(seq_by_pos[pos][0], copies)
 
         try:
             for d in chaos.deliver(self._outbox_stream(seq_by_pos), self.chaos_cfg,
                                    on_schedule=on_schedule):
-                if not self._put(Envelope(d.raw, seq_by_pos[d.source_seq])):
+                seq, created = seq_by_pos[d.source_seq]
+                if not self._put(Envelope(d.raw, seq, created)):
                     return
                 self.metrics.deliveries_enqueued += 1
                 left_by_pos[d.source_seq] -= 1
@@ -346,6 +402,7 @@ class Pipeline:
                 if done:
                     return
         except BaseException as e:   # noqa: BLE001
+            obs.emit("consumer_failed", logging.ERROR, error=f"{type(e).__name__}: {e}")
             if isinstance(e, CircuitOpen):
                 self.metrics.stop_reason = f"circuit breaker: {e}"
                 log.error("circuit breaker opened: %s", e)
@@ -361,6 +418,7 @@ class Pipeline:
         ingestion_time = opdb.utc_now_iso()   # one stamp per micro-batch
         valid: list[tuple[dict, str]] = []    # (row, content_sha)
         valid_raw: dict[str, str] = {}        # event_id -> raw, to quarantine sink rejects verbatim
+        created_by_id: dict[str, str] = {}    # event_id -> outbox created_at (latency)
         rejects: list[QuarantineItem] = []
         for env in envs:
             ev, errs = contract.validate(env.raw)
@@ -373,7 +431,16 @@ class Pipeline:
             row = dict(ev.__dict__)
             row["ingestion_time"] = ingestion_time
             valid.append((row, content_sha(ev.to_json())))
+            if m._max_event_time and ev.event_time < m._max_event_time:     # arrived behind the frontier
+                behind = (datetime.fromisoformat(m._max_event_time)
+                          - datetime.fromisoformat(ev.event_time)).total_seconds() / 3600
+                m.event_lateness.observe(behind)
+            else:
+                m._max_event_time = ev.event_time
+                m.event_lateness.observe(0.0)
             valid_raw.setdefault(ev.event_id, env.raw)
+            if env.created_at:
+                created_by_id.setdefault(ev.event_id, env.created_at)
 
         # 1) keep the evidence first; 2) then judge whether something systemic is wrong
         total_q = self.quarantine.add(rejects, batch_no)
@@ -406,8 +473,17 @@ class Pipeline:
                                    watermark_after, [(r["event_id"], sha_by_id[r["event_id"]])
                                                      for r in rows])
         budget = [max(1, int(len(rows) * cfg.max_reject_fraction))]  # poison rows allowed
+        t_write = time.monotonic()
         written = self._write_isolating_poison(batch_no, rows, "", valid_raw, budget)
+        write_s = time.monotonic() - t_write
+        if rows:
+            m.sink_commit.observe(write_s)
         m.valid += len(written)
+        committed_at = datetime.now(timezone.utc)
+        for row in written:
+            created = created_by_id.get(row["event_id"])
+            if created:
+                m.e2e_latency.observe((committed_at - datetime.fromisoformat(created)).total_seconds())
 
         if cfg.crash_after_sink_commit_batch == batch_no:
             raise opdb.SimulatedCrash(f"crash after sink commit of batch {batch_no}, "
@@ -415,6 +491,7 @@ class Pipeline:
 
         # 6) seen_events + checkpoint (+ ledger COMMITTED): one SQLite transaction
         m.checkpoint_seq = watermark_after
+        m.max_checkpoint_lag = max(m.max_checkpoint_lag, m.last_outbox_seq - watermark_after)
         done_rows = [(r["event_id"], sha_by_id[r["event_id"]]) for r in written]
         if intent:
             self.state.finish_batch(self.consumer, batch_no, watermark_after, done_rows,
@@ -424,6 +501,9 @@ class Pipeline:
         if self.state:
             m.checkpoints_saved += 1
         self._next_batch_no += 1
+        obs.emit("batch_committed", batch_no=batch_no, deliveries=len(envs), written=len(written),
+                 rejected=len(rejects), checkpoint=watermark_after,
+                 sink_write_ms=round(write_s * 1000, 1))
         log.debug("batch %d: %d deliveries, %d written, checkpoint %d",
                   batch_no, len(envs), len(written), m.checkpoint_seq)
 
@@ -461,6 +541,8 @@ class Pipeline:
 
         def on_retry(attempt, exc, delay):
             self.metrics.sink_retries += 1
+            obs.emit("sink_retry", logging.WARNING, batch_no=batch_no, part=part, attempt=attempt,
+                     error=f"{type(exc).__name__}: {exc}", backoff_s=round(delay, 4))
             log.warning("batch %d%s attempt %d failed (%s); retrying in %.3fs",
                         batch_no, part, attempt, exc, delay)
 
@@ -487,6 +569,8 @@ class Pipeline:
                 raw = raw_by_id.get(r["event_id"]) or json.dumps(r, sort_keys=True, default=str)
                 self.quarantine.add([QuarantineItem(SINK_REJECTED, [str(e)], raw)], batch_no)
                 self.metrics.quarantined_sink += 1
+                obs.emit("poison_quarantined", logging.WARNING, batch_no=batch_no, part=part,
+                         event_id=r["event_id"], error=str(e))
                 log.warning("batch %d%s: quarantined poison row %s (%s)",
                             batch_no, part, r["event_id"], e)
                 return []
