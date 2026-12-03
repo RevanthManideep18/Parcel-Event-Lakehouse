@@ -9,4 +9,4 @@ Coming back after a break? Do these in order.
 5. Run `.venv/bin/python -m parcel_lakehouse.demo` (whole system, about 3 s): step 3 must show `duplicated ids 0`, step 7 `projection == full rebuild: True`. Then `.venv/bin/python -m parcel_lakehouse.crashtest`: 10/10 PASS.
 6. Check `docs/failure-diary.md` for anything left open.
 
-**Current position:** all 12 milestones done and pushed (M12 = commit 1a47dcd). Open journal questions: M4–M7 and M12. Possible next steps, none started: a `CONFLICT_RESOLVED` event, producer clock skew in the generator, a steady-state latency benchmark in watch mode, fencing for two consumers.
+**Current position:** all 12 milestones done and pushed (M12 = commit 1a47dcd). Open journal questions: M4–M7. Possible next steps, none started: a `CONFLICT_RESOLVED` event, producer clock skew in the generator, a steady-state latency benchmark in watch mode, fencing for two consumers.
