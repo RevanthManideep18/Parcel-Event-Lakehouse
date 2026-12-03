@@ -180,3 +180,14 @@ Real and simulated failures: what happened, why, and what changed.
 - The guarantees "table" had blank lines between milestone groups. In GitHub Markdown a blank line ends a table, so everything after M3 rendered as plain text with pipes. Fixed by giving each group its own header row.
 - The sequence diagram claimed the snapshot properties carry `max_seq`. The code writes `pel.batch_id` and `pel.rows`. Fixed the diagram.
 - **Lesson:** docs drift like code. Re-read them against the code before each push.
+
+## 2026-12-02 — After M12: my prediction about two consumers was wrong
+- **What I claimed** (M12 Q1 mentor notes): two consumers with the same name would both write the same events, giving duplicates.
+- **What happened** (fencing disabled, second consumer started after the first's 2nd batch, 3 runs): the second consumer crashed with `IntegrityError: UNIQUE constraint failed: batch_ledger.batch_id`. Data stayed correct (600 rows, 0 duplicates, 0 missing).
+- **Why:** M7's never-reused batch numbers plus `UNIQUE(batch_id)`. Both computed the same next number, and `seen_events` stopped re-writes of rows the first had already recorded.
+- **Lesson:** run the experiment before teaching the outcome. The protection was real but accidental (it relies on identical batch IDs), so fencing is still needed, but for a more precise reason than I gave.
+- **A first attempt at the experiment** started both consumers at once; one crashed creating the Iceberg catalog (`table iceberg_tables already exists`) before reading any data. Racing *startup* is a different failure from racing *ingest*.
+
+## 2026-12-02 — After M12: two sinks with the same run_id
+- A fencing test ran two consumer names with two `ListSink()`s, both defaulting to `run_id="list"`. Both generated `list-b000001`, and the ledger's `UNIQUE(batch_id)` refused the second (fails closed). Fixed the test (`ListSink(run_id="audit_copy")`).
+- **Lesson:** batch IDs must be unique across consumers, not just within one. The constraint enforces it; a sink's `run_id` should be its consumer name.

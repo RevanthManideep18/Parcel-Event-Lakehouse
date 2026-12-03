@@ -50,6 +50,7 @@ from datetime import timedelta
 from pathlib import Path
 
 CRASH_EXIT = 137
+BUSY_EXIT = 75          # EX_TEMPFAIL: refused, another process holds the consumer (lease.py)
 CONSUMER = "raw_ingest"
 BATCH = 40
 N_EVENTS = 600
@@ -117,8 +118,9 @@ def _install_crash(point: str, at: int, catalog_cls) -> None:
         raise SystemExit(f"unknown crash point {point!r}")
 
 
-def child(root: Path, point: str, at: int, poison: str | None) -> None:
+def child(root: Path, point: str, at: int, poison: str | None, delay: float = 0.0) -> None:
     from parcel_lakehouse import chaos, lakehouse
+    from parcel_lakehouse.lease import ConsumerBusy
     from parcel_lakehouse.pipeline import Pipeline, PipelineConfig
     from parcel_lakehouse.quarantine import SqliteQuarantine
     from parcel_lakehouse.resilience import FaultInjectingSink, RetryPolicy
@@ -131,11 +133,15 @@ def child(root: Path, point: str, at: int, poison: str | None) -> None:
     if poison:
         sink = FaultInjectingSink(sink, poison=lambda r: r["event_id"] == poison)
     _install_crash(point, at, type(cat))
-    Pipeline(root / "op.db", sink, PipelineConfig(batch_size=BATCH),
-             chaos.ChaosConfig(p_conflict=0.0),      # conflicts invent new event_ids (M8)
-             quarantine=SqliteQuarantine(root / "state.db"),
-             retry=RetryPolicy(max_attempts=4, base_delay_s=0.01, max_delay_s=0.05),
-             state=StateStore(root / "state.db"), consumer=CONSUMER).run()
+    try:
+        Pipeline(root / "op.db", sink, PipelineConfig(batch_size=BATCH, consumer_delay_s=delay),
+                 chaos.ChaosConfig(p_conflict=0.0),      # conflicts invent new event_ids (M8)
+                 quarantine=SqliteQuarantine(root / "state.db"),
+                 retry=RetryPolicy(max_attempts=4, base_delay_s=0.01, max_delay_s=0.05),
+                 state=StateStore(root / "state.db"), consumer=CONSUMER).run()
+    except ConsumerBusy as e:
+        print(f"refused: {e}", file=sys.stderr)
+        sys.exit(BUSY_EXIT)
 
 
 # ====================================================================== parent side
@@ -177,9 +183,42 @@ def make_source(path: Path, n_events: int = N_EVENTS, seed: int = 21) -> None:
     c.close()
 
 
-def _child_cmd(root: Path, step: Step, poison: str | None) -> list[str]:
+def _child_cmd(root: Path, step: Step, poison: str | None, delay: float = 0.0) -> list[str]:
     return [sys.executable, "-m", "parcel_lakehouse.crashtest", "child", "--root", str(root),
-            "--point", step.point, "--at", str(step.at), "--poison", poison or ""]
+            "--point", step.point, "--at", str(step.at), "--poison", poison or "",
+            "--delay", str(delay)]
+
+
+def spawn(root: Path, step: Step = Step(), delay: float = 0.0) -> subprocess.Popen:
+    """Start a child without waiting (fencing tests run two at once)."""
+    return subprocess.Popen(_child_cmd(root, step, None, delay), env=_env(),
+                            stdout=subprocess.DEVNULL, stderr=open(root / "child.err", "a"))
+
+
+def wait_for_lease(root: Path, epoch: int = 1, batches: int = 1, timeout_s: float = 60) -> None:
+    """Block until a child holds the lease at `epoch` and has started `batches` batches."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            c = sqlite3.connect(f"file:{root / 'state.db'}?mode=ro", uri=True, timeout=0.2)
+            try:
+                r = c.execute("SELECT epoch FROM consumer_leases WHERE consumer = ?", (CONSUMER,)).fetchone()
+            finally:
+                c.close()
+            if r and r[0] == epoch and _ledger_max(root) >= batches:
+                return
+        except sqlite3.Error:
+            pass
+        time.sleep(0.01)
+    raise TimeoutError(f"no lease at epoch {epoch} after {timeout_s}s")
+
+
+def new_case(work: Path, source: Path, name: str) -> Path:
+    root = work / name
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    shutil.copy(source, root / "op.db")
+    return root
 
 
 def _env() -> dict:
@@ -337,12 +376,13 @@ def main() -> None:
     ch.add_argument("--point", default="none")
     ch.add_argument("--at", type=int, default=0)
     ch.add_argument("--poison", default="")
+    ch.add_argument("--delay", type=float, default=0.0)
     ap.add_argument("--out", type=Path, default=Path("data/m12/crash"))
     ap.add_argument("--parallel", type=int, default=4)
     ap.add_argument("--json", type=Path, help="also write the results here")
     a = ap.parse_args()
     if a.cmd == "child":
-        child(a.root, a.point, a.at, a.poison or None)
+        child(a.root, a.point, a.at, a.poison or None, a.delay)
         return
     shutil.rmtree(a.out, ignore_errors=True)
     t0 = time.monotonic()

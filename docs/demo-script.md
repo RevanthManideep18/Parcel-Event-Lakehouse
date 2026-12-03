@@ -6,7 +6,7 @@ runs locally, stops by itself, and uses fictional data.
 **Before you start** (on AC power):
 ```bash
 cd "Project 3"
-.venv/bin/pytest                 # 177 passed (about 45 s; includes the crash matrix)
+.venv/bin/pytest                 # 184 passed (about 47 s; includes the crash matrix and fencing tests)
 ```
 
 ## Part 1: the story (6 min) — `python -m parcel_lakehouse.demo --pause`
@@ -31,7 +31,7 @@ If asked "how do you know the test can fail?": "I broke recovery on purpose. Fou
 
 ## Part 3: the honest limits (1 min)
 
-Open the README's **Known limitations**. Say: single machine, one consumer per name, no fencing, maintenance with no writer running. Durability covers process crashes: surviving power loss on macOS costs 40× per commit (`docs/benchmarks.md`), and it's off. Then `docs/postgres-debezium-kafka.md`: "Here's what changes with production components, and what doesn't."
+Open the README's **Known limitations**. Say: single machine (one consumer per name, enforced by an OS lock plus an epoch token, but the token stops short of the Iceberg commit), maintenance with no writer running. Durability covers process crashes: surviving power loss on macOS costs 40× per commit (`docs/benchmarks.md`), and it's off. Then `docs/postgres-debezium-kafka.md`: "Here's what changes with production components, and what doesn't."
 
 ## Likely questions
 

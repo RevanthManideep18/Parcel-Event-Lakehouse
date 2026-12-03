@@ -246,3 +246,22 @@ A larger allowance means fewer corrections but later final numbers. 12 h covers 
 **Decision:** keep FULL without `fullfsync` for this project, and document it. The guarantee we test is "survives process and kernel crashes". Power-loss durability can't be tested on a laptop, and paying 40× for an untested claim teaches the wrong habit.
 
 **In production on macOS:** turn `fullfsync` on, and group several changes into one transaction if the 4 ms per commit is too slow. On Linux, plain `fsync` already reaches stable storage on most drives.
+
+## ADR-020: Fencing with an OS lock plus an epoch token (after M12)
+**Context:** ADR-012 *assumed* one consumer process per name. Your M12 Q1 answer asked what happens when that assumption breaks.
+
+**Decision:**
+1. **Mutual exclusion:** `run()` holds `flock(LOCK_EX | LOCK_NB)` on `<state.db>.<consumer>.lock` for its whole duration. A second holder gets `ConsumerBusy` before reading anything (the crash harness exits 75).
+2. **Fencing token:** acquiring bumps `consumer_leases.epoch` (also recording pid, host and time). The StateStore remembers its epoch, and `begin_batch`, `finish_batch`, `record_batch` and recovery's resolutions check it **inside** their transaction. A mismatch raises `Fenced`.
+3. **Position reload:** after taking the lease, the pipeline always reloads its checkpoint and next batch number, because `__init__` read them before the lease was held.
+
+**Why a lock, not a heartbeat lease:** on one machine the kernel knows exactly whether the holder is alive. The lock is freed the instant the process dies (even `kill -9`, tested), and is kept while it's merely paused. A timed lease would have to guess, and a wrong guess is exactly what creates zombies. Distributed systems use timed leases because they *can't* know; that's when tokens become essential.
+
+**Why a token as well:** it guards what the lock can't: a deleted or recreated lock file (two inodes, two "holders"), or a file system that doesn't honour `flock`.
+
+**Measured without fencing** (lock and token disabled, second consumer started after the first's 2nd batch, 3 runs): the second consumer crashed with `IntegrityError` every time and the data stayed correct. Both computed the same next batch number, and the ledger's `UNIQUE(batch_id)` refused the second. That protection was accidental: it depends on both deriving identical batch IDs.
+
+**Limits:**
+- The token doesn't reach the Iceberg commit. A superseded holder that already passed `begin_batch` can still commit that one batch; its state write is then refused, and the successor's recovery settles it (tested).
+- It's safe because the lock stops a successor from starting while the old holder lives. Closing it fully would need the sink to check the token atomically with its commit, as Kafka brokers do with producer epochs.
+- `SqliteQuarantine` writes aren't fenced; they're idempotent.

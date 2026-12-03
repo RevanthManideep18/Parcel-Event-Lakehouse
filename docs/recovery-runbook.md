@@ -64,3 +64,12 @@ Measured by `python -m parcel_lakehouse.crashtest` (M12): a real process killed 
 
 ## 8. Dedupe index retention
 Prune with `maintenance.prune_seen_events(state, consumer)`, which forgets only entries with `outbox_seq ≤ checkpoint`. **Never prune by batch count or age**: while a late event holds the checkpoint back, any number of batches can sit above it, and forgetting them duplicates rows on the next restart (ADR-017). Pre-M12 entries (no seq) are never pruned; they disappear only with a rebuild of the consumer into a new table.
+
+## 9. "consumer … is running elsewhere" (`ConsumerBusy`, exit 75)
+Another live process holds this consumer name; the message names its pid, host, epoch and start time.
+- If that process is legitimately running, **do nothing**: your run was refused before touching anything.
+- If you believe it's dead: `ps -p <pid>`. A truly dead process can't hold the lock (the kernel releases it on exit), so a refusal means something *is* alive, possibly stopped (`T` in `ps`). Resume it (`kill -CONT`) or terminate it, then rerun.
+- **Never delete `state.db.<consumer>.lock` to get past this.** That creates two holders; the epoch token then stops the older one at its next state write, but one batch may already have reached Iceberg.
+
+## 10. `Fenced: this process holds epoch N, but the current epoch is M`
+Another process took over this consumer, usually because the lock file was removed. The fenced process stops without moving the checkpoint. Its in-flight batch stays `PENDING`, and the current holder settles it from evidence on its next start. Find out why two holders existed: `sqlite3 state.db "SELECT * FROM consumer_leases;"`.

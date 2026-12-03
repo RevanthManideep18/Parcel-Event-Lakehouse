@@ -57,11 +57,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from parcel_lakehouse import chaos, contract, opdb
+from parcel_lakehouse import chaos, contract, lease as lease_mod, opdb
 from parcel_lakehouse import observability as obs
 from parcel_lakehouse.quarantine import (CONTRACT, DUPLICATE_CONFLICT, SINK_REJECTED,
                                          MemoryQuarantine, QuarantineItem)
-from parcel_lakehouse.recovery import Resolution, recover
+from parcel_lakehouse.recovery import recover
 from parcel_lakehouse.state import ProgressTracker, StateStore, content_sha
 from parcel_lakehouse.resilience import (CircuitOpen, PermanentSinkError, RetryPolicy,
                                          call_with_retry)
@@ -126,6 +126,7 @@ class Metrics:
     checkpoints_saved: int = 0
     first_batch_no: int = 0
     recovered: list = field(default_factory=list)
+    lease_epoch: int | None = None              # fencing token of this run (lease.py)
     backlog_start: int = 0
     backlog_end: int = 0
     backlog_age_end_s: float | None = None
@@ -148,7 +149,7 @@ class Metrics:
             "quarantined_contract": self.quarantined_contract, "quarantined_sink": self.quarantined_sink,
             "duplicate_conflicts": self.duplicate_conflicts, "sink_retries": self.sink_retries,
             "sink_splits": self.sink_splits, "batches": self.batches,
-            "recovered_batches": len(self.recovered),
+            "recovered_batches": len(self.recovered), "lease_epoch": self.lease_epoch,
             "recoveries": [(r.batch_id, r.status) for r in self.recovered],
             "backlog_start": self.backlog_start, "backlog_end": self.backlog_end,
             "backlog_age_end_s": self.backlog_age_end_s, "checkpoint_seq": self.checkpoint_seq,
@@ -208,13 +209,26 @@ class Pipeline:
 
     # ------------------------------------------------------------ public
     def run(self) -> Metrics:
+        """With a StateStore, the whole run holds the consumer's lease (lease.py): a second
+        live process with the same consumer name gets ConsumerBusy before touching anything."""
+        if not self.state:
+            return self._run()
+        lease = lease_mod.acquire(self.state, self.consumer)
+        self.metrics.lease_epoch = lease.epoch
+        try:
+            return self._run()
+        finally:
+            lease_mod.release(self.state, lease)
+
+    def _run(self) -> Metrics:
         m = self.metrics
         m.started_at = time.monotonic()
         if self.state:
             self._recover_before_start()
         self._check_checkpoint_vs_source()
         m.backlog_start = self._backlog()[0]
-        obs.emit("run_started", consumer=self.consumer, resumed_from_seq=m.resumed_from_seq,
+        obs.emit("run_started", consumer=self.consumer, lease_epoch=m.lease_epoch,
+                 resumed_from_seq=m.resumed_from_seq,
                  backlog=m.backlog_start, recovered=[(r.batch_id, r.status) for r in m.recovered])
         threads = [threading.Thread(target=self._produce, name="producer"),
                    threading.Thread(target=self._consume, name="consumer")]
@@ -253,19 +267,19 @@ class Pipeline:
             c.close()
 
     def _recover_before_start(self) -> None:
-        """Settle PENDING batches from commit evidence, THEN load the (maybe moved) checkpoint."""
-        res: list[Resolution] = recover(self.state, self.sink, self.consumer)
-        self.metrics.recovered = res
-        if res:
-            cp = self.state.load_checkpoint(self.consumer)
-            m = self.metrics
-            m.last_outbox_seq = m.resumed_from_seq = m.checkpoint_seq = cp.last_outbox_seq
-            self._tracker = ProgressTracker(cp.last_outbox_seq)
-            self._next_batch_no = self.state.next_batch_no(self.consumer)
-            m.first_batch_no = self._next_batch_no
-            if cp.last_outbox_seq:
-                self.chaos_cfg = dataclasses.replace(
-                    self.chaos_cfg, seed=self._base_chaos_seed + 7919 * cp.last_outbox_seq)
+        """Settle PENDING batches from commit evidence, THEN load the checkpoint. Always
+        reloaded: __init__ read it before the lease was held, so it may be stale (another
+        process may have run in between)."""
+        self.metrics.recovered = recover(self.state, self.sink, self.consumer)
+        cp = self.state.load_checkpoint(self.consumer)
+        m = self.metrics
+        m.last_outbox_seq = m.resumed_from_seq = m.checkpoint_seq = cp.last_outbox_seq
+        self._tracker = ProgressTracker(cp.last_outbox_seq)
+        self._next_batch_no = self.state.next_batch_no(self.consumer)
+        m.first_batch_no = self._next_batch_no
+        if cp.last_outbox_seq:
+            self.chaos_cfg = dataclasses.replace(
+                self.chaos_cfg, seed=self._base_chaos_seed + 7919 * cp.last_outbox_seq)
 
     def _check_checkpoint_vs_source(self) -> None:
         """A checkpoint beyond the newest outbox row means op.db was replaced or reset.

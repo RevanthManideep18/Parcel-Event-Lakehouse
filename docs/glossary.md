@@ -140,3 +140,7 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Replication slot (M12 comparison):** PostgreSQL's bookmark for a CDC reader. WAL is kept until the reader confirms it, so a forgotten slot fills the disk.
 - **Consumer lag (M12 comparison):** Kafka's name for the backlog: messages after a consumer group's committed offset.
 - **Fencing (M12 comparison):** stopping an old, presumed-dead instance from writing after a new one has taken over (epochs, generation IDs). This project has none; it assumes one consumer process per name.
+
+- **Fencing token / epoch (after M12):** a number that goes up every time someone takes over. Every write carries it, and a write with an old number is refused, so a "zombie" holder that wakes up can't do damage.
+- **`flock` (after M12):** an advisory whole-file lock from the OS. The kernel releases it when the holder's process ends for any reason, which makes it an exact liveness signal on one machine. Not reliable on network file systems.
+- **Zombie (after M12):** a process everyone believes is dead that is actually paused, and may wake up and keep writing.

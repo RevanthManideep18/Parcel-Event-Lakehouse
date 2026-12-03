@@ -66,6 +66,14 @@ CREATE TABLE IF NOT EXISTS batch_ledger (
     PRIMARY KEY (consumer, batch_no)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS consumer_leases (   -- fencing (lease.py): who holds which epoch
+    consumer     TEXT PRIMARY KEY,
+    epoch        INTEGER NOT NULL CHECK (epoch >= 1),
+    owner_pid    INTEGER NOT NULL,
+    owner_host   TEXT NOT NULL,
+    acquired_at  TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS batch_planned_rows (   -- only while a batch is PENDING
     consumer    TEXT NOT NULL,
     batch_no    INTEGER NOT NULL,
@@ -123,6 +131,7 @@ class StateStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._fence: dict[str, int] = {}   # consumer -> epoch this process holds (lease.py)
         # check_same_thread=False is safe only because every use holds self._lock.
         self._conn = sqlite3.connect(self.path, autocommit=True, timeout=5.0,
                                      check_same_thread=False)
@@ -140,6 +149,49 @@ class StateStore:
             r = self._conn.execute("SELECT last_outbox_seq, last_batch_no FROM checkpoints"
                                    " WHERE consumer = ?", (consumer,)).fetchone()
         return Checkpoint(r[0], r[1]) if r else Checkpoint()
+
+    # ------------------------------------------------------------ fencing (lease.py)
+    def take_lease(self, consumer: str, pid: int, host: str) -> int:
+        """Bump the epoch and record the new holder. Call ONLY while holding the OS lock."""
+        with self._lock:
+            c = self._conn
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                r = c.execute("SELECT epoch FROM consumer_leases WHERE consumer = ?", (consumer,)).fetchone()
+                epoch = (r[0] if r else 0) + 1
+                c.execute("INSERT INTO consumer_leases VALUES (?, ?, ?, ?, ?) ON CONFLICT (consumer)"
+                          " DO UPDATE SET epoch = excluded.epoch, owner_pid = excluded.owner_pid,"
+                          " owner_host = excluded.owner_host, acquired_at = excluded.acquired_at",
+                          (consumer, epoch, pid, host, utc_now_iso()))
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+        return epoch
+
+    def set_fence(self, consumer: str, epoch: int | None) -> None:
+        with self._lock:
+            if epoch is None:
+                self._fence.pop(consumer, None)
+            else:
+                self._fence[consumer] = epoch
+
+    def lease_holder(self, consumer: str) -> dict | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM consumer_leases WHERE consumer = ?", (consumer,)).fetchone()
+        return dict(r) if r else None
+
+    def _check_fence(self, c, consumer: str) -> None:
+        """Inside a write transaction: refuse if another process took this consumer over.
+        Without a registered epoch (tests, tools that hold no lease) there is nothing to check."""
+        mine = self._fence.get(consumer)
+        if mine is None:
+            return
+        r = c.execute("SELECT epoch FROM consumer_leases WHERE consumer = ?", (consumer,)).fetchone()
+        if not r or r[0] != mine:
+            from parcel_lakehouse.lease import Fenced
+            raise Fenced(f"consumer {consumer!r}: this process holds epoch {mine}, "
+                         f"but the current epoch is {r[0] if r else None}")
 
     @staticmethod
     def _set_checkpoint(c, consumer: str, watermark: int, batch_no: int, now: str) -> None:
@@ -174,6 +226,7 @@ class StateStore:
             c = self._conn
             c.execute("BEGIN IMMEDIATE")
             try:
+                self._check_fence(c, consumer)
                 c.executemany(
                     "INSERT OR IGNORE INTO seen_events (event_id, content_sha, consumer, batch_no,"
                     " first_seen_at, outbox_seq) VALUES (?, ?, ?, ?, ?, ?)",
@@ -203,6 +256,7 @@ class StateStore:
             c = self._conn
             c.execute("BEGIN IMMEDIATE")
             try:
+                self._check_fence(c, consumer)
                 open_ = c.execute("SELECT batch_id FROM batch_ledger WHERE consumer = ? AND"
                                   " status = 'PENDING'", (consumer,)).fetchone()
                 if open_:
@@ -238,6 +292,7 @@ class StateStore:
             c = self._conn
             c.execute("BEGIN IMMEDIATE")
             try:
+                self._check_fence(c, consumer)
                 c.executemany(
                     "INSERT OR IGNORE INTO seen_events (event_id, content_sha, consumer, batch_no,"
                     " first_seen_at, outbox_seq) VALUES (?, ?, ?, ?, ?, ?)",

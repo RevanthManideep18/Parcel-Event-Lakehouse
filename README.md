@@ -103,6 +103,7 @@ caffeinate -i -s .venv/bin/python -m parcel_lakehouse.m11_demo   # M11: metrics/
 
 .venv/bin/python -m parcel_lakehouse.demo [--pause]   # the whole system in one ~3 s run (see docs/demo-script.md)
 .venv/bin/python -m parcel_lakehouse.crashtest        # M12: kill real processes at 10 crash points, check invariants (~10 s)
+# a second run with the same consumer name while one is running is refused: ConsumerBusy (fencing, lease.py)
 caffeinate -i -s .venv/bin/python -m parcel_lakehouse.bench   # M12: benchmarks -> data/m12/bench/results.json (~1 min)
 ```
 
@@ -204,12 +205,15 @@ The M7 tests were mutation-checked: switching recovery off fails 7 of them, and 
 | A real process killed (`os._exit` / `SIGKILL`) at any of 10 points (after intent, inside the Iceberg catalog commit, after it, inside the SQLite state transaction, after it, mid-bisection, during recovery, 3 random kills) restarts to: no duplicate `event_id`, nothing missing, nothing invented, no PENDING batch, checkpoint at the end, and the same projection as a run that never crashed | M12 | `test_crash_matrix` (25 child processes) |
 | Dedupe entries are forgotten only when their outbox seq is at or below the checkpoint, so pruning can never cause a duplicate; the old count-based rule provably does | M12 | `test_count_based_pruning_would_duplicate[by_checkpoint]` vs `[by_count_UNSAFE]`, `test_checkpoint_pruning_bounds_the_index_and_keeps_a_margin` |
 | A pre-M12 `state.db` is migrated in place; entries with an unknown seq are never pruned | M12 | `test_pre_m12_state_db_is_migrated_and_unknown_seqs_are_never_pruned` |
+| **Fencing:** a second live process (or thread) with the same consumer name is refused at start (`ConsumerBusy`, exit 75) and changes nothing; a killed holder's lease is free at once; other consumer names run side by side | after M12 | `test_second_process_is_refused_while_the_first_runs`, `test_kill_releases_the_lease_at_once_and_the_successor_finishes`, `test_same_name_in_the_same_process_is_refused_too`, `test_different_consumer_names_run_side_by_side` |
+| A holder whose epoch was superseded can't start a batch or move the checkpoint (`Fenced`); its successor settles the in-flight batch from evidence, with no duplicates | after M12 | `test_superseded_holder_is_fenced_and_its_successor_recovers`, `test_a_fenced_holder_cannot_start_a_new_batch` |
+| A pipeline built while another run was active reloads its position after taking the lease (no stale checkpoint) | after M12 | `test_a_pipeline_built_while_another_ran_reloads_its_position` |
 
-The crash matrix was mutation-checked: making recovery ignore commit evidence turns 4 of 10 cases red, with 18–36 duplicate rows each, **while the projection stays identical**. Duplicates must be checked on the raw table.
+The crash matrix was mutation-checked: making recovery ignore commit evidence turns 4 of 10 cases red, with 18–36 duplicate rows each, **while the projection stays identical**. Duplicates must be checked on the raw table. The fencing tests were mutation-checked too: removing the OS lock fails 2 of them, and removing the epoch check fails the other 2.
 
 ## Known limitations
 
-- **Single machine, one consumer process per consumer name.** There's no fencing; two consumers with the same name would corrupt the ledger (recovery refuses contradictory evidence, but can't prevent it).
+- **Single machine.** One live process per consumer name is now *enforced* (fencing, ADR-020): an OS lock plus an epoch token checked in every state transaction. The token doesn't reach the Iceberg commit itself, and `flock` isn't reliable on network file systems, so keep `state.db` on a local disk.
 - **Durability = survives process and kernel crashes**, tested by the crash matrix. On macOS, plain `fsync` doesn't flush the drive cache. Surviving power loss needs `PRAGMA fullfsync=ON`, measured at **40× slower** per outbox commit (0.1 ms → 4 ms, [benchmarks](docs/benchmarks.md)), and off by default (ADR-019). Power loss can't be tested here.
 - **Maintenance assumes no writer is running.** The orphan safety margin only protects against mistakes.
 - **Human decisions aren't events.** A manual `CONFLICT` resolution would be lost on replay; the fix is a `CONFLICT_RESOLVED` event through the outbox (not built).

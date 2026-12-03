@@ -219,6 +219,7 @@ Your override point is the deepest one: **if a decision is not in the log, a rep
 **Mentor notes:**
 - **Q1, right category, wrong layer.**
   - Iceberg already guards its own metadata. PyIceberg's `SqlCatalog.commit_table` swaps the pointer only `WHERE metadata_location = <the one I read>`, and otherwise raises `CommitFailedException("Table has been updated by another process")`. That's optimistic concurrency, so a lost manifest update can't happen there.
+  - *(Correction after testing, see the failure diary: the "duplicates" outcome below was a prediction. Measured with fencing disabled, the second consumer crashed with `IntegrityError` on `UNIQUE(batch_id)` and the data stayed correct, 3 of 3 runs. That protection is accidental, so fencing (ADR-020) was still built.)*
   - The real race is in **our** state: two consumers with the same name.
     - Both resume from the same checkpoint and read the same outbox rows.
     - Both run `lookup()` before either runs `finish_batch()`, so both see every ID as new.

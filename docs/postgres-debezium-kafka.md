@@ -52,7 +52,7 @@ These are the ideas the twelve milestones were really about. A bigger stack does
 ## What gets genuinely harder
 
 - **Many writers.** PostgreSQL allows concurrent transactions, so per-package version assignment needs locking, and outbox commit order ≠ insert order. Debezium reads the WAL in commit order, which is why log-based CDC beats polling by an id column there. A polling relay can skip a row whose transaction committed late with a smaller id; this project's single writer can't have that problem.
-- **Partitions and rebalances.** Consumers come and go, partitions move, and several consumer instances need **fencing** (Kafka's generation IDs, the transactional producer's epochs). This project assumes one consumer process per name (ADR-012) and has no fencing.
+- **Partitions and rebalances.** Consumers come and go, partitions move, and several consumer instances need **fencing** (Kafka's generation IDs, the transactional producer's epochs). This project enforces one consumer process per name with an OS lock plus an epoch token (ADR-020). That works because one machine knows exactly which processes are alive; across machines you need timed leases, and then the token has to reach the sink too.
 - **Replication slots.** A forgotten slot is the classic PostgreSQL-CDC outage: unbounded WAL growth.
 - **Snapshots of existing data.** Debezium can snapshot the existing tables first, then stream. Snapshot-to-stream handover is its own source of duplicates.
 - **Operating it:** a Kafka cluster, Connect workers, a schema registry, an object store and a catalog service. That's why this project uses none of them.
