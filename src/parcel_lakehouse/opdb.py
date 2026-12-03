@@ -229,6 +229,52 @@ def record_correction(
     )
 
 
+RESOLUTION_SCHEMA_VERSION = 3     # CONFLICT_RESOLVED exists from contract v3 (contract.py)
+
+
+def record_conflict_resolution(
+    conn: sqlite3.Connection,
+    package_id: str,
+    resolves_version: int,
+    chosen_event_id: str,
+    *,
+    reason: str,
+    decided_by: str,
+    event_time: str | None = None,
+    event_id: str | None = None,
+) -> OutboxEvent:
+    """A HUMAN DECISION, recorded as an event: "at version N of this package, the true event
+    is chosen_event_id".  Same transaction rules as every other change: the package's version
+    goes up by one (its status does not change) and the outbox row is written atomically.
+
+    Why an event and not a manual fix downstream: a fix applied only in the lakehouse is lost
+    on the next replay (M10 Q2).  An event in the log is applied by every replay, the same way.
+    The decision is about downstream data, so the source can't check that chosen_event_id was
+    ever delivered; the projection applies it only if that event exists at version N.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT status, entity_version FROM packages WHERE package_id = ?",
+                           (package_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown package {package_id}")
+        if not 1 <= resolves_version <= row["entity_version"]:
+            raise ValueError(f"{package_id} has no version {resolves_version} to resolve")
+        ev = OutboxEvent(
+            event_id=event_id or str(uuid.uuid4()), package_id=package_id,
+            entity_version=row["entity_version"] + 1, event_time=event_time or utc_now_iso(),
+            event_type="CONFLICT_RESOLVED", schema_version=RESOLUTION_SCHEMA_VERSION,
+            payload={"resolves_version": resolves_version, "chosen_event_id": chosen_event_id,
+                     "reason": reason, "decided_by": decided_by})
+        _upsert_package(conn, ev, row["status"])      # version + 1, status unchanged
+        _insert_outbox(conn, ev)
+        conn.execute("COMMIT")
+        return ev
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def naive_record_status_change(
     conn: sqlite3.Connection,
     package_id: str,

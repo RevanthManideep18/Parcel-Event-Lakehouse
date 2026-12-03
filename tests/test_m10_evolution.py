@@ -49,15 +49,18 @@ def test_v2_with_and_without_the_optional_field_is_valid():
     (_with(p_weight_grams="heavy"), "BAD:payload.weight_grams"),
     (_with(p_weight_grams=0), "BAD:payload.weight_grams"),
     (_with(p_weight_grams=200_000), "BAD:payload.weight_grams"),
-    (_with(schema_version=3), "UNSUPPORTED_SCHEMA_VERSION"),
+    (_with(schema_version=4), "UNSUPPORTED_SCHEMA_VERSION"),   # v3 exists since CONFLICT_RESOLVED
 ])
 def test_contract_rejects(event, code):
     assert code in contract.validate(event)[1]
 
 
 # ---------------------------------------------------------------- compatibility registry
-def _v3(**changes):
-    spec = {et: dict(fields) for et, fields in contract.PAYLOAD_SPECS[2].items()}
+LATEST = max(contract.PAYLOAD_SPECS)          # 3 since CONFLICT_RESOLVED; proposals build on it
+
+
+def _next(**changes):
+    spec = {et: dict(fields) for et, fields in contract.PAYLOAD_SPECS[LATEST].items()}
     for et in spec:
         for name, fs in changes.items():
             if fs is None:
@@ -69,8 +72,8 @@ def _v3(**changes):
 
 def test_adding_an_optional_field_is_accepted():
     reg = ContractRegistry.current()
-    reg.register(3, _v3(signature_required=FieldSpec(("str", "null"), required=False)))
-    assert reg.latest == 3
+    reg.register(LATEST + 1, _next(signature_required=FieldSpec(("str", "null"), required=False)))
+    assert reg.latest == LATEST + 1
 
 
 @pytest.mark.parametrize("change, expect", [
@@ -84,9 +87,9 @@ def test_adding_an_optional_field_is_accepted():
 def test_incompatible_changes_are_rejected_with_reasons(change, expect):
     reg = ContractRegistry.current()
     with pytest.raises(IncompatibleSchemaChange) as e:
-        reg.register(3, _v3(**change))
+        reg.register(LATEST + 1, _next(**change))
     assert any(expect in v for v in e.value.violations)
-    assert reg.latest == 2                               # nothing registered
+    assert reg.latest == LATEST                          # nothing registered
 
 
 # ---------------------------------------------------------------- data: v1 -> v2 rolling upgrade
@@ -145,9 +148,9 @@ def test_mixed_v1_v2_stream_needs_no_quarantine(tmp_path, mixed_db):
     assert m.quarantined_contract == 0 and m.valid == 900
 
 
-def test_a_v3_event_from_a_too_new_producer_is_quarantined(tmp_path, mixed_db):
+def test_a_v4_event_from_a_too_new_producer_is_quarantined(tmp_path, mixed_db):
     c = opdb.connect(mixed_db)
-    opdb.record_status_change(c, "PKG-777777", "CREATED", schema_version=3)
+    opdb.record_status_change(c, "PKG-777777", "CREATED", schema_version=4)
     c.close()
     q = SqliteQuarantine(tmp_path / "q.db")
     Pipeline(mixed_db, lakehouse.IcebergSink(

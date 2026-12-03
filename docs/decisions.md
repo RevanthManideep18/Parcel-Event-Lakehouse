@@ -265,3 +265,30 @@ A larger allowance means fewer corrections but later final numbers. 12 h covers 
 - The token doesn't reach the Iceberg commit. A superseded holder that already passed `begin_batch` can still commit that one batch; its state write is then refused, and the successor's recovery settles it (tested).
 - It's safe because the lock stops a successor from starting while the old holder lives. Closing it fully would need the sink to check the token atomically with its commit, as Kafka brokers do with producer epochs.
 - `SqliteQuarantine` writes aren't fenced; they're idempotent.
+
+## ADR-021: Human conflict decisions are events in the log (after M12)
+**Context:** M8 marks two different payloads for one version as `CONFLICT` and never guesses. In your M10 Q2 answer you pointed out that a real company resolves these by hand, and a hand fix made only in the lakehouse disappears on replay.
+
+**Decision:**
+- Contract **v3** adds one event type, `CONFLICT_RESOLVED` `{resolves_version, chosen_event_id, reason, decided_by}`. That's an add-only change, and `check_contract_change(v2, v3)` returns no violations.
+- `opdb.record_conflict_resolution()` writes it through the outbox like any change: the package version + 1, status unchanged, one transaction.
+- **Projections** treat it as a *control event*:
+  - `status_versions` holds facts only; `resolutions` holds the latest decision per (package, version).
+  - `effective_versions` keeps only the chosen content at a decided version, and only if the chosen event really is one of that version's events.
+  - `current_status` takes its status from the highest *fact* version.
+  - Two new views: `resolved_conflicts` and `unmatched_resolutions`. Two new `delivery_metrics` columns: `conflicts_resolved` and `resolutions_unmatched`.
+- **The window watermark ignores decisions.** They're stamped when someone decided, and would otherwise finalise every open window at once.
+
+**Why it's safe:**
+- A decision can't create a fact, only choose among delivered ones, and an unmatched decision changes nothing.
+- The projection is still a pure function of the events: same result in any arrival order (tested), and a rebuild equals incremental.
+
+**Measured (demo):**
+- **Decisions:** 40 conflicting versions (5 at a current version, 35 in history), 40 decisions, 0 conflicts left, delivered 473 → 476.
+- **Windows:** one FINAL day restated with the same 156 packages but `avg_hours` 19.1177 → 19.0587, because two delivered packages had their *version 1* in conflict, so their start time, and hence their delivery hours, only became known after the decision.
+- **Replay:** after the decisions, a replay into a separate table equals the main line on `current_status` and `delivery_facts`. Before this ADR, the main line kept CONFLICT while the replay didn't.
+
+**Consequences:**
+- M10's "too-new producer" example moved from v3 to v4.
+- The validator now rejects a known event type used with a version that lacks it (`BAD:event_type`). Before, it silently skipped payload validation.
+- `PublishReport` restatement reasons now name what changed (`avg_hours`, `revoked`), not only counts.

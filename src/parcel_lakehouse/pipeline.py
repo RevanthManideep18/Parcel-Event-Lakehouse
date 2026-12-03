@@ -531,7 +531,7 @@ class Pipeline:
         Same id + same content  -> a harmless duplicate: drop and count it.
         Same id + other content -> not a duplicate but a contradiction: quarantine it."""
         m = self.metrics
-        known = self.state.lookup([row["event_id"] for row, _ in valid])
+        known = self.state.lookup([row["event_id"] for row, _ in valid], self.consumer)
         keep, conflicts = [], []
         for row, sha in valid:
             eid = row["event_id"]

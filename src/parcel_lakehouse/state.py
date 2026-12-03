@@ -44,6 +44,18 @@ from pathlib import Path
 
 from parcel_lakehouse.opdb import utc_now_iso
 
+SEEN_EVENTS_DDL = """
+CREATE TABLE IF NOT EXISTS seen_events (
+    event_id     TEXT NOT NULL,
+    content_sha  TEXT NOT NULL,      -- detects "same id, different content"
+    consumer     TEXT NOT NULL,
+    batch_no     INTEGER NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    outbox_seq   INTEGER,            -- M12: where it came from; NULL = unknown (pre-M12)
+    PRIMARY KEY (consumer, event_id) -- each consumer has its OWN index (fixed after M12)
+) STRICT;
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS checkpoints (
     consumer        TEXT PRIMARY KEY,
@@ -83,14 +95,7 @@ CREATE TABLE IF NOT EXISTS batch_planned_rows (   -- only while a batch is PENDI
     PRIMARY KEY (consumer, batch_no, event_id)
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS seen_events (
-    event_id     TEXT PRIMARY KEY,
-    content_sha  TEXT NOT NULL,      -- detects "same id, different content"
-    consumer     TEXT NOT NULL,
-    batch_no     INTEGER NOT NULL,
-    first_seen_at TEXT NOT NULL,
-    outbox_seq   INTEGER             -- M12: where it came from; NULL = unknown (pre-M12)
-) STRICT;
+""" + SEEN_EVENTS_DDL + """
 CREATE INDEX IF NOT EXISTS seen_by_seq ON seen_events (consumer, outbox_seq);
 """
 
@@ -142,6 +147,7 @@ class StateStore:
             cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
             if cols and col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        self._rekey_seen_events()
         self._conn.executescript(SCHEMA)
 
     def load_checkpoint(self, consumer: str) -> Checkpoint:
@@ -207,14 +213,44 @@ class StateStore:
             " updated_at = excluded.updated_at",
             (consumer, watermark, batch_no, now))
 
-    def lookup(self, event_ids: list[str]) -> dict[str, str]:
-        """event_id -> content_sha for the ids already seen. Chunked to respect SQLite limits."""
+    def _rekey_seen_events(self) -> None:
+        """Until this fix seen_events was keyed by event_id ALONE and lookup() ignored the
+        consumer: a second consumer on the same state.db saw the first one's ids as
+        "already written" and silently wrote nothing.  SQLite can't ALTER a primary key, so
+        an old table is rebuilt once, in one transaction."""
+        pk = [r[1] for r in sorted(self._conn.execute("PRAGMA table_info(seen_events)"),
+                                   key=lambda r: r[5]) if r[5]]
+        if pk != ["event_id"]:
+            return                                   # new table, or already rekeyed
+        c = self._conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            c.execute("ALTER TABLE seen_events RENAME TO seen_events_old")
+            c.execute("DROP INDEX IF EXISTS seen_by_seq")
+            c.execute(SEEN_EVENTS_DDL)
+            c.execute("INSERT INTO seen_events (event_id, content_sha, consumer, batch_no, first_seen_at,"
+                      " outbox_seq) SELECT event_id, content_sha, consumer, batch_no, first_seen_at,"
+                      " outbox_seq FROM seen_events_old")
+            c.execute("DROP TABLE seen_events_old")
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+
+    def lookup(self, event_ids: list[str], consumer: str | None = None) -> dict[str, str]:
+        """event_id -> content_sha for the ids THIS consumer already handled (all consumers
+        if None: inspection only). Chunked to respect SQLite limits."""
         out: dict[str, str] = {}
         with self._lock:
             for i in range(0, len(event_ids), 500):
                 chunk = event_ids[i:i + 500]
-                q = f"SELECT event_id, content_sha FROM seen_events WHERE event_id IN ({','.join('?' * len(chunk))})"
-                out.update({r[0]: r[1] for r in self._conn.execute(q, chunk)})
+                q = (f"SELECT event_id, content_sha FROM seen_events"
+                     f" WHERE event_id IN ({','.join('?' * len(chunk))})")
+                args = list(chunk)
+                if consumer is not None:
+                    q += " AND consumer = ?"
+                    args.append(consumer)
+                out.update({r[0]: r[1] for r in self._conn.execute(q, args)})
         return out
 
     def record_batch(self, consumer: str, batch_no: int, watermark: int,

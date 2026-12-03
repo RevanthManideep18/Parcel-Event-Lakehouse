@@ -191,3 +191,17 @@ Real and simulated failures: what happened, why, and what changed.
 ## 2026-12-02 — After M12: two sinks with the same run_id
 - A fencing test ran two consumer names with two `ListSink()`s, both defaulting to `run_id="list"`. Both generated `list-b000001`, and the ledger's `UNIQUE(batch_id)` refused the second (fails closed). Fixed the test (`ListSink(run_id="audit_copy")`).
 - **Lesson:** batch IDs must be unique across consumers, not just within one. The constraint enforces it; a sink's `run_id` should be its consumer name.
+
+## 2026-12-02 — After M12: the dedupe index was shared by every consumer (since M6)
+- **What:** `seen_events` had `PRIMARY KEY (event_id)`, and `lookup()` didn't filter by consumer. A second consumer name on the same `state.db` saw the first one's IDs as "already written" and **silently wrote nothing** (`valid=0`, no error).
+- **How it surfaced:** `test_different_consumer_names_run_side_by_side` (fencing) failed on one run in the CONFLICT_RESOLVED work. It had passed before only because the faster consumer happened to finish second. A timing-dependent pass is a bug report you haven't read yet.
+- **Fix:** key by `(consumer, event_id)` and pass the consumer to `lookup()`. Old tables are rebuilt once in one transaction (SQLite can't `ALTER` a primary key). There's now a deterministic test that doesn't depend on timing.
+- **Lesson:** "idempotent per consumer" was assumed everywhere and checked nowhere, because no test put two consumers on one state file until fencing.
+
+## 2026-12-02 — After M12: the validator skipped checks for a type its version didn't have
+- **What:** `validate()` looked up the payload spec for (version, type). If the type was real but absent from that version, the spec was `None`, and the payload was **accepted without any checks**. Harmless while every version had the same types; adding `CONFLICT_RESOLVED` in v3 would have let a v1 `CONFLICT_RESOLVED` with any payload through.
+- **Fix:** `BAD:event_type` when the type isn't in its version's spec (tested, mutation-checked).
+
+## 2026-12-02 — After M12: a test that couldn't fail, and a restatement nobody could read
+- `test_a_decision_about_an_old_version_does_not_roll_status_back` survived the exact mutation it was written for. It gave the decision version 3 while a later fact had version 4, which can't happen through the outbox (a decision takes the *next* version). With version 5 it fails under the mutation as it should.
+- The demo's restatement read "156 → 156 delivered (+0 −0)": a FINAL day was restated with nothing visibly changed. The real change was `avg_hours` (two packages' start times became known when their version 1 was settled). Restatement reasons now name the field that changed.

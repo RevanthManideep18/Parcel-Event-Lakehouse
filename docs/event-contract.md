@@ -9,7 +9,7 @@ Every event, wherever it is stored (outbox row, queue message, Iceberg row), has
 | `entity_version` | int ≥ 1 | producer, inside the transaction | The package's state version after this change. Strictly +1 per change. Used to order events for one package. |
 | `event_time` | ISO-8601 UTC | producer | When it happened in the real world (the scan). May be earlier than when we hear about it. |
 | `ingestion_time` | ISO-8601 UTC | **consumer** | When the lakehouse received it. Not in the outbox, because the producer can't know it. |
-| `event_type` | string | producer | `PACKAGE_STATUS_CHANGED` or `PACKAGE_STATUS_CORRECTED` (M2) |
+| `event_type` | string | producer | `PACKAGE_STATUS_CHANGED`, `PACKAGE_STATUS_CORRECTED` (M2), or `CONFLICT_RESOLVED` (v3) |
 | `schema_version` | int | producer | Version of the payload's shape. v1 = `1`. |
 | `payload` | JSON object | producer | depends on `event_type`, see below |
 
@@ -47,9 +47,23 @@ A correction never overwrites history. It is a **new** entity version that point
 |---|---|---|
 | 1 | initial | supported |
 | 2 | **adds optional** `payload.weight_grams` (int, 1..100000) to both event types | supported (producers since 11-03 12:00 in the demo data) |
-| 3+ | unknown | rejected as `UNSUPPORTED_SCHEMA_VERSION` → quarantine |
+| 3 | **adds a new event type** `CONFLICT_RESOLVED` (see below); v2 types unchanged | supported |
+| 4+ | unknown | rejected as `UNSUPPORTED_SCHEMA_VERSION` → quarantine |
 
 - A v1 event carrying `weight_grams` is invalid (`UNKNOWN_FIELD:payload.weight_grams`): v1 never had it.
 - **Compatibility rule (add-only):** a new version may only add **optional** fields or new event types. Removing a field, changing its type, adding a required field, flipping optional↔required, or narrowing a range is rejected by `ContractRegistry.register()` (see `compatibility.py`).
 - The specs are **data** (`contract.PAYLOAD_SPECS`), so versions can be compared mechanically.
 - The raw table also has an optional `weight_grams` column (field ID 10), copied from the payload by the sink. The payload keeps the value too, and projections read it from there.
+
+## CONFLICT_RESOLVED (schema_version 3)
+
+A **human decision, recorded as an event**: "at version N of this package, the true event is E".
+Written with `opdb.record_conflict_resolution()` through the outbox, in one transaction with the package row. The package's `entity_version` goes up by one; its status does not change.
+
+**Payload:** `{"resolves_version": <int < entity_version>, "chosen_event_id": <uuid>, "reason": <string>, "decided_by": <string>}`. There's no `status`: it's rejected as `UNKNOWN_FIELD:payload.status`.
+
+- **Only from v3.** A `CONFLICT_RESOLVED` event marked v1 or v2 is rejected as `BAD:event_type`. Until this change the validator silently skipped payload checks for a known type missing from its version.
+- `event_time` = when the person decided (possibly weeks later). It's **not** a fact time, so the window watermark ignores it.
+- **How projections apply it:** at version N, keep only the chosen event's content. The latest decision for a version wins; earlier ones stay in `proj_versions` as the audit trail. A decision naming an event that isn't one of version N's events changes nothing and appears in `unmatched_resolutions`. A decision never becomes a package status.
+- **Why an event:** a fix made only downstream disappears on the next replay. A decision in the log is applied again by every replay.
+- **Not supported:** "neither candidate is right". A person can only choose among events that were delivered. A wrong fact needs a `PACKAGE_STATUS_CORRECTED` from the source.

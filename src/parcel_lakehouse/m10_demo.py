@@ -120,11 +120,11 @@ def main() -> None:
     except IncompatibleSchemaChange as e:
         print(f"   our policy: drop 'payload' -> REJECTED: {e.violations[0][:80]}")
     c = opdb.connect(db)
-    opdb.record_status_change(c, "PKG-999001", "CREATED", schema_version=3)
+    opdb.record_status_change(c, "PKG-999001", "CREATED", schema_version=4)   # v3 exists since CONFLICT_RESOLVED
     c.close()
     m = Pipeline(db, lakehouse.IcebergSink(table, run_id="raw_ingest"), PipelineConfig(),
                  quarantine=q, state=StateStore(st)).run()
-    print(f"   a v3 event from a too-new producer: written {m.valid}, quarantined {m.quarantined_contract} "
+    print(f"   a v4 event from a too-new producer: written {m.valid}, quarantined {m.quarantined_contract} "
           f"({[r['error_codes'] for r in q.rows('CONTRACT') if r['package_id'] == 'PKG-999001']})")
 
     hr("5) time travel: the table and the projection as they were before the upgrade")

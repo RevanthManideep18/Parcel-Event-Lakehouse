@@ -2,7 +2,7 @@
 
     outbox -> unreliable transport -> validate/quarantine -> dedupe -> Iceberg raw table
            -> crash -> recovery from commit evidence -> projections -> daily windows
-           -> health -> maintenance
+           -> a human resolves conflicts BY WRITING EVENTS -> health -> maintenance
 
 Run:  .venv/bin/python -m parcel_lakehouse.demo            Stops by itself. Files: data/demo/
       add --pause to wait for Enter between steps (for presenting)
@@ -109,12 +109,40 @@ def main() -> None:
     for r in pub.sql("SELECT window_start, status, delivered, round(avg_hours, 1) FROM latest_windows ORDER BY 1"):
         print("    ", r)
 
-    step(6, "observability: one report per run, health checks")
+    step(6, "a person resolves the conflicts by writing CONFLICT_RESOLVED events (contract v3)")
+    conflicts = proj.sql("SELECT package_id, entity_version, statuses FROM version_conflicts ORDER BY ALL")
+    at_current = proj.sql("SELECT count(*) FROM current_status WHERE status = 'CONFLICT'")[0][0]
+    print(f"   {len(conflicts)} conflicting versions: {at_current} at a package's current version (shown as"
+          f" CONFLICT), {len(conflicts) - at_current} in older history (packages_with_unclean_history)")
+    c = opdb.connect(db)
+    for i, (pkg, v, statuses) in enumerate(conflicts):   # simulated operator: checks the source, decides
+        truth = c.execute("SELECT event_id, json_extract(payload, '$.status') FROM outbox"
+                          " WHERE package_id = ? AND entity_version = ?", (pkg, v)).fetchone()
+        opdb.record_conflict_resolution(c, pkg, v, truth[0], reason="matches the courier scan log",
+                                        decided_by="ops-analyst-07")
+        if i < 5:
+            print(f"   {pkg} v{v}: candidates {statuses} -> decided {truth[1]}")
+    if len(conflicts) > 5:
+        print(f"   ... {len(conflicts) - 5} more decisions")
+    c.close()
+    r3 = run()                               # decisions travel the same path as every other event
+    proj.apply_incremental()
+    print("  ", proj.sql("SELECT conflicts, conflicts_resolved, delivered FROM delivery_metrics"),
+          "(conflicts, resolved, delivered)")
+    rep2 = pub.publish()
+    for ws, *_ in rep2.restated:
+        why = pub.sql("SELECT reason FROM latest_windows WHERE window_start = ?", [ws])[0][0]
+        print(f"   RESTATED {ws}: {why}")
+    print(f"   provisional days updated quietly: {[str(u) for u in rep2.updated]};"
+          f" watermark unchanged: {rep2.watermark == rep.watermark}")
+
+    step(7, "observability: one report per run, health checks")
     obs.record_run(a.out / "state.db", "raw_ingest", r2)
     print("   run 1:", [(n, lvl) for n, lvl, _ in obs.health(r1) if lvl != "OK"] or "all OK")
     print("   run 2:", [(n, lvl) for n, lvl, _ in obs.health(r2) if lvl != "OK"] or "all OK")
+    print("   run 3:", [(n, lvl) for n, lvl, _ in obs.health(r3) if lvl != "OK"] or "all OK")
 
-    step(7, "maintenance keeps disk bounded; nothing is lost")
+    step(8, "maintenance keeps disk bounded; nothing is lost")
     before = mt.dir_size(a.out / "lake")
     mt.compact(table, min_files=4)
     proj.apply_incremental()

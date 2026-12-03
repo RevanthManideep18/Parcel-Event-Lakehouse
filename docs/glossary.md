@@ -144,3 +144,6 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Fencing token / epoch (after M12):** a number that goes up every time someone takes over. Every write carries it, and a write with an old number is refused, so a "zombie" holder that wakes up can't do damage.
 - **`flock` (after M12):** an advisory whole-file lock from the OS. The kernel releases it when the holder's process ends for any reason, which makes it an exact liveness signal on one machine. Not reliable on network file systems.
 - **Zombie (after M12):** a process everyone believes is dead that is actually paused, and may wake up and keep writing.
+
+- **Control event (after M12):** an event that changes how other events are interpreted, rather than stating a fact. `CONFLICT_RESOLVED` is one: it never becomes a status, and its `event_time` (when someone decided) doesn't move the event-time watermark.
+- **Audit trail (after M12):** every decision kept with who made it, why and when, including decisions that were later replaced. Here the replaced decisions stay in `proj_versions`; only the latest per version applies.

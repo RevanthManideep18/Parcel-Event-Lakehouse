@@ -20,6 +20,14 @@ EQUAL VERSIONS:
     package's status becomes 'CONFLICT' (with the candidate statuses) and conflicting
     versions are left out of delivery facts until someone resolves them.
 
+RESOLVING (contract v3): a person decides by writing a CONFLICT_RESOLVED event through the
+outbox ("at version N the true event is E").  It is a CONTROL event, not a fact:
+  * it never becomes a package status (status IS NULL in proj_versions);
+  * the latest resolution per (package, N) wins; older ones stay as the audit trail;
+  * it applies only if E really is one of version N's events -- otherwise it is reported
+    in unmatched_resolutions and changes nothing (never drops every candidate);
+  * because it lives in the log, a replay applies it again: decisions survive rebuilds.
+
 The projection file is DERIVED data: deleting it and calling rebuild() reproduces it.
 """
 
@@ -38,7 +46,7 @@ CREATE TABLE IF NOT EXISTS proj_versions (
     entity_version     BIGINT  NOT NULL,
     event_type         VARCHAR NOT NULL,
     event_time         TIMESTAMPTZ NOT NULL,
-    status             VARCHAR NOT NULL,
+    status             VARCHAR,              -- NULL for CONFLICT_RESOLVED (a decision, not a fact)
     location           VARCHAR,
     corrects_version   BIGINT,
     effective_time     TIMESTAMPTZ,
@@ -48,6 +56,12 @@ CREATE TABLE IF NOT EXISTS proj_versions (
 -- M10: additive migration for projection files created before v2 existed
 ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS schema_version INTEGER;
 ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS weight_grams BIGINT;
+-- contract v3: CONFLICT_RESOLVED (additive again; older files had status NOT NULL)
+ALTER TABLE proj_versions ALTER COLUMN status DROP NOT NULL;
+ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS resolves_version BIGINT;
+ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS chosen_event_id VARCHAR;
+ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS decided_by VARCHAR;
+ALTER TABLE proj_versions ADD COLUMN IF NOT EXISTS reason VARCHAR;
 CREATE TABLE IF NOT EXISTS proj_progress (
     name               VARCHAR PRIMARY KEY,
     last_snapshot_id   BIGINT,
@@ -58,13 +72,49 @@ CREATE TABLE IF NOT EXISTS proj_progress (
 """
 
 VIEWS = """
+-- facts only: every event that says what state a package was in
+CREATE OR REPLACE VIEW status_versions AS
+SELECT * FROM proj_versions WHERE event_type <> 'CONFLICT_RESOLVED';
+
+-- the latest decision per (package, version); earlier decisions remain in proj_versions
+CREATE OR REPLACE VIEW resolutions AS
+SELECT package_id, resolves_version AS entity_version, chosen_event_id, reason, decided_by,
+       entity_version AS decided_at_version, event_time AS decided_at
+FROM proj_versions WHERE event_type = 'CONFLICT_RESOLVED'
+QUALIFY row_number() OVER (PARTITION BY package_id, resolves_version
+                           ORDER BY entity_version DESC) = 1;
+
+-- a decision that names an event which is not (yet) one of that version's events
+CREATE OR REPLACE VIEW unmatched_resolutions AS
+SELECT r.* FROM resolutions r
+LEFT JOIN status_versions s ON s.event_id = r.chosen_event_id
+                           AND s.package_id = r.package_id AND s.entity_version = r.entity_version
+WHERE s.event_id IS NULL;
+
+-- facts after decisions: at a resolved version keep only the chosen content
+CREATE OR REPLACE VIEW effective_versions AS
+SELECT s.* FROM status_versions s
+LEFT JOIN resolutions r ON r.package_id = s.package_id AND r.entity_version = s.entity_version
+LEFT JOIN status_versions chosen ON chosen.event_id = r.chosen_event_id
+                                AND chosen.package_id = s.package_id
+                                AND chosen.entity_version = s.entity_version
+WHERE chosen.event_id IS NULL OR s.content_sha = chosen.content_sha;
+
 CREATE OR REPLACE VIEW version_candidates AS
 SELECT package_id, entity_version,
        count(*)                                  AS n_events,
        count(DISTINCT content_sha)               AS n_contents,
        list(DISTINCT status ORDER BY status)     AS statuses,
        list(event_id ORDER BY event_id)          AS event_ids
-FROM proj_versions GROUP BY ALL;
+FROM effective_versions GROUP BY ALL;
+
+-- conflicts that a decision settled (they would be CONFLICT without it)
+CREATE OR REPLACE VIEW resolved_conflicts AS
+SELECT r.*, list(DISTINCT s.status ORDER BY s.status) AS statuses_before
+FROM resolutions r
+JOIN status_versions s USING (package_id, entity_version)
+WHERE r.chosen_event_id IN (SELECT event_id FROM status_versions)
+GROUP BY ALL HAVING count(DISTINCT s.content_sha) > 1;
 
 CREATE OR REPLACE VIEW version_conflicts AS
 SELECT * FROM version_candidates WHERE n_contents > 1;
@@ -74,15 +124,17 @@ CREATE OR REPLACE VIEW clean_versions AS
 SELECT v.* EXCLUDE (rn) FROM (
     SELECT p.*, row_number() OVER (PARTITION BY p.package_id, p.entity_version
                                    ORDER BY p.event_id) AS rn
-    FROM proj_versions p
+    FROM effective_versions p
     JOIN version_candidates c USING (package_id, entity_version)
     WHERE c.n_contents = 1
 ) v WHERE rn = 1;
 
 CREATE OR REPLACE VIEW current_status AS
-WITH latest AS (
-    SELECT package_id, max(entity_version) AS entity_version,
-           count(DISTINCT entity_version)  AS versions_seen
+WITH latest AS (       -- status comes from the highest FACT; decisions take versions too
+    SELECT package_id,
+           max(entity_version) FILTER (WHERE event_type <> 'CONFLICT_RESOLVED') AS entity_version,
+           count(DISTINCT entity_version)  AS versions_seen,
+           max(entity_version)             AS max_version
     FROM proj_versions GROUP BY ALL
 ), top AS (
     SELECT c.* FROM version_candidates c JOIN latest l USING (package_id, entity_version)
@@ -95,7 +147,7 @@ SELECT t.package_id,
        t.n_contents > 1                                                  AS has_conflict,
        t.statuses                                                        AS candidate_statuses,
        l.versions_seen,
-       l.versions_seen = t.entity_version                                AS history_complete
+       l.versions_seen = l.max_version                                   AS history_complete
 FROM top t
 JOIN latest l ON l.package_id = t.package_id
 LEFT JOIN clean_versions cv ON cv.package_id = t.package_id
@@ -143,7 +195,9 @@ SELECT count(*)                                                              AS 
              / nullif(count(*) FILTER (WHERE status = 'DELIVERED'), 0), 4)  AS first_attempt_rate,
        count(*) FILTER (WHERE NOT history_clean)                             AS packages_with_unclean_history,
        count(weight_grams)                                                   AS packages_with_weight,
-       round(avg(weight_grams) FILTER (WHERE status = 'DELIVERED'), 1)       AS avg_weight_delivered_g
+       round(avg(weight_grams) FILTER (WHERE status = 'DELIVERED'), 1)       AS avg_weight_delivered_g,
+       (SELECT count(*) FROM resolved_conflicts)                             AS conflicts_resolved,
+       (SELECT count(*) FROM unmatched_resolutions)                          AS resolutions_unmatched
 FROM delivery_facts;
 """
 
@@ -159,8 +213,12 @@ SELECT event_id, package_id, entity_version, event_type, event_time,
        md5(concat_ws('|', event_type, CAST(epoch_us(event_time) AS VARCHAR), payload)),
        $snap,
        schema_version,
-       TRY_CAST(payload::JSON ->> 'weight_grams' AS BIGINT)   -- from the payload: works for
-FROM {src}                                                    -- files written before AND after the column existed
+       TRY_CAST(payload::JSON ->> 'weight_grams' AS BIGINT),  -- from the payload: works for files
+       TRY_CAST(payload::JSON ->> 'resolves_version' AS BIGINT),  -- written before AND after
+       payload::JSON ->> 'chosen_event_id',                       -- a column existed
+       payload::JSON ->> 'decided_by',
+       payload::JSON ->> 'reason'
+FROM {src}
 """
 
 

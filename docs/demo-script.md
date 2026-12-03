@@ -6,7 +6,7 @@ runs locally, stops by itself, and uses fictional data.
 **Before you start** (on AC power):
 ```bash
 cd "Project 3"
-.venv/bin/pytest                 # 184 passed (about 47 s; includes the crash matrix and fencing tests)
+.venv/bin/pytest                 # 202 passed (about 48 s; includes the crash matrix and fencing tests)
 ```
 
 ## Part 1: the story (6 min) — `python -m parcel_lakehouse.demo --pause`
@@ -20,8 +20,9 @@ Press Enter between steps. What to say at each one:
 | 3 restart | `RECOVERED_COMMITTED`, `duplicated ids 0` | "Before reading anything, recovery asks Iceberg: which rows carry this batch's ID? All of them, so the batch is settled without rewriting. Every outbox event is there exactly once. The 40 extra rows are conflicting copies the chaotic transport invented; they get flagged, not hidden." |
 | 4 projections | `CONFLICT 5` | "Current status is decided by `entity_version`, never arrival order. Two different payloads for the same version aren't guessed at: they become CONFLICT, and delivery counts are understated, not overstated." |
 | 5 windows | FINAL vs PROVISIONAL days | "Deliveries are counted on the day they *happened*. A day becomes FINAL only once the watermark passes its end plus 12 hours of lateness. Later changes become RESTATED versions; nothing published is edited." |
-| 6 health | run 1 `CRIT`, run 2 `recovery WARN` | "Every run leaves a report: backlog, latency, duplicates, retries, recoveries. You can tell what happened without reading code." |
-| 7 maintenance | files before → after, `projection == rebuild: True` | "Many small commits mean many small files. Compact, expire and remove orphans: the disk shrinks, nothing is lost, and the incremental projection still equals a full rebuild." |
+| 6 decisions | 40 decisions, `conflicts 0`, `RESTATED 2026-11-03 … avg_hours` | "Nobody guesses at a conflict, but a person can decide, and the decision is an **event** through the outbox. That's why a replay keeps it. The FINAL day is restated with the same packages but a new average: two packages' start times only became known once their version 1 was settled." |
+| 7 health | run 1 `CRIT`, run 2 `recovery WARN`, run 3 all OK | "Every run leaves a report: backlog, latency, duplicates, retries, recoveries. You can tell what happened without reading code." |
+| 8 maintenance | files before → after, `projection == rebuild: True` | "Many small commits mean many small files. Compact, expire and remove orphans: the disk shrinks, nothing is lost, and the incremental projection still equals a full rebuild." |
 
 ## Part 2: the proof (3 min) — `python -m parcel_lakehouse.crashtest`
 

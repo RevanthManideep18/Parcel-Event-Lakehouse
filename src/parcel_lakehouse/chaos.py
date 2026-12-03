@@ -109,7 +109,7 @@ def deliver(events: Iterable[dict], cfg: ChaosConfig = ChaosConfig(),
             hold(pos + jitter + rng.randint(1, 50), Delivery(clean, "duplicate", pos))
         if rng.random() < cfg.p_malformed:
             hold(pos + rng.randint(0, cfg.reorder_window), Delivery(_corrupt(ev, rng), "malformed", pos))
-        if rng.random() < cfg.p_conflict:
+        if rng.random() < cfg.p_conflict and "status" in ev["payload"]:   # not for CONFLICT_RESOLVED
             hold(pos + rng.randint(1, cfg.reorder_window), Delivery(_conflicting(ev, rng), "conflict", pos))
         if on_schedule is not None:
             on_schedule(pos, tiebreak - scheduled_before)

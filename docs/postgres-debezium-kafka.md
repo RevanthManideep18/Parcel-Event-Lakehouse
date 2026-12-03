@@ -63,5 +63,5 @@ These are the ideas the twelve milestones were really about. A bigger stack does
 - A **publication log** with PROVISIONAL / FINAL / RESTATED (M9).
 - Checking **duplicates on the raw table**, not on projections: the M12 mutation test showed projections stayed identical with 36 duplicate rows underneath.
 
-## Known gap carried over: human decisions are not events
-When someone resolves a `CONFLICT` by hand, that decision lives nowhere in the log, so a replay can't reproduce it (M10 Q2). In either stack, the fix is the same: emit a `CONFLICT_RESOLVED` event through the outbox and let projections apply it like any other event. Not built here.
+## Human decisions are events (built after M12)
+When someone resolves a `CONFLICT`, the decision is written as a `CONFLICT_RESOLVED` event through the outbox (ADR-021), so every replay applies it the same way. In the Kafka version it's the same event on the same topic, keyed by `package_id`, so it stays ordered with that package's other events. Consumers that build state (Flink, the Iceberg projections) treat it as a control event.

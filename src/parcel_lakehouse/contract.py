@@ -20,7 +20,7 @@ from parcel_lakehouse.opdb import VALID_STATUSES
 
 CONTRACT_FIELDS = ("event_id", "package_id", "entity_version", "event_time",
                    "event_type", "schema_version", "payload")
-EVENT_TYPES = frozenset({"PACKAGE_STATUS_CHANGED", "PACKAGE_STATUS_CORRECTED"})
+EVENT_TYPES = frozenset({"PACKAGE_STATUS_CHANGED", "PACKAGE_STATUS_CORRECTED", "CONFLICT_RESOLVED"})
 
 
 @dataclass(frozen=True)
@@ -39,10 +39,19 @@ _CORR = {"corrects_version": FieldSpec(("int",)), "effective_time": FieldSpec(("
 # M10, v2: an OPTIONAL package weight. Producers may send it; v1 producers keep working.
 _V2 = {"weight_grams": FieldSpec(("int",), required=False, min=1, max=100_000)}
 
+# v3: a NEW EVENT TYPE (add-only). A human's decision about a CONFLICT, recorded through the
+# outbox like any other event, so every replay applies it the same way. It carries no status:
+# it narrows one earlier version's candidates to the chosen event (projections.py).
+_RESOLVED = {"resolves_version": FieldSpec(("int",)), "chosen_event_id": FieldSpec(("uuid",)),
+             "reason": FieldSpec(("str",)), "decided_by": FieldSpec(("str",))}
+
 PAYLOAD_SPECS: dict[int, dict[str, dict[str, FieldSpec]]] = {
     1: {"PACKAGE_STATUS_CHANGED": _BASE, "PACKAGE_STATUS_CORRECTED": _BASE | _CORR},
     2: {"PACKAGE_STATUS_CHANGED": _BASE | _V2, "PACKAGE_STATUS_CORRECTED": _BASE | _CORR | _V2},
+    3: {"PACKAGE_STATUS_CHANGED": _BASE | _V2, "PACKAGE_STATUS_CORRECTED": _BASE | _CORR | _V2,
+        "CONFLICT_RESOLVED": _RESOLVED},
 }
+BACK_REFERENCES = ("corrects_version", "resolves_version")   # must point to an EARLIER version
 SUPPORTED_SCHEMA_VERSIONS = frozenset(PAYLOAD_SPECS)
 PACKAGE_ID_RE = re.compile(r"^PKG-\d{6}$")
 INT64_MAX = 2**63 - 1   # Iceberg "long"; a bigger version would poison the sink (M5)
@@ -90,6 +99,7 @@ _TYPE_CHECKS = {
     "int": lambda v: _is_int(v),
     "utc_ts": lambda v: _is_utc_iso(v),
     "status": lambda v: v in VALID_STATUSES,
+    "uuid": lambda v: _is_uuid(v),
 }
 
 
@@ -124,8 +134,10 @@ def validate(raw: str | bytes | dict) -> tuple[Event | None, list[str]]:
         errors.append("UNSUPPORTED_SCHEMA_VERSION")
 
     p = raw["payload"]
-    spec = PAYLOAD_SPECS.get(raw["schema_version"], {}).get(raw["event_type"]) \
-        if _is_int(raw["schema_version"]) else None
+    by_type = PAYLOAD_SPECS.get(raw["schema_version"], {}) if _is_int(raw["schema_version"]) else {}
+    spec = by_type.get(raw["event_type"])
+    if by_type and raw["event_type"] in EVENT_TYPES and spec is None:
+        errors.append("BAD:event_type")          # a real type, but not in THIS version (e.g. v1 + v3 type)
     if not isinstance(p, dict):
         errors.append("BAD:payload")
     elif spec is not None:                       # unknown version/type already reported above
@@ -141,10 +153,11 @@ def validate(raw: str | bytes | dict) -> tuple[Event | None, list[str]]:
                 ok = False
             if not ok:
                 errors.append(f"BAD:payload.{name}")
-        if "corrects_version" in spec and f"BAD:payload.corrects_version" not in errors:
-            cv = p.get("corrects_version")          # cross-field rule: must point backwards
-            if not (_is_int(raw["entity_version"]) and 1 <= cv < raw["entity_version"]):
-                errors.append("BAD:payload.corrects_version")
+        for ref in BACK_REFERENCES:                 # cross-field rule: must point backwards
+            if ref in spec and f"BAD:payload.{ref}" not in errors:
+                cv = p.get(ref)
+                if not (_is_int(raw["entity_version"]) and 1 <= cv < raw["entity_version"]):
+                    errors.append(f"BAD:payload.{ref}")
         errors += [f"UNKNOWN_FIELD:payload.{k}" for k in sorted(set(p) - set(spec))]
 
     if errors:

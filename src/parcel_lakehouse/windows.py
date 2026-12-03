@@ -105,8 +105,11 @@ class WindowPublisher:
         self.con.execute(PUB_SCHEMA)
 
     def watermark(self) -> datetime | None:
-        """max(event_time) - bounded_delay, but never lower than the last one published."""
-        [(max_t,)] = self.proj.sql("SELECT max(event_time) FROM proj_versions")
+        """max(event_time) - bounded_delay, but never lower than the last one published.
+        Only FACTS count: a CONFLICT_RESOLVED event is stamped when someone decided (maybe
+        weeks later) and would otherwise finalise every open window at once."""
+        [(max_t,)] = self.proj.sql("SELECT max(event_time) FROM proj_versions"
+                                   " WHERE event_type <> 'CONFLICT_RESOLVED'")
         prev = self.con.execute("SELECT watermark FROM publisher_state WHERE id = 1").fetchall()
         candidates = [w for w in ((max_t - self.policy.bounded_delay) if max_t else None,
                                   prev[0][0] if prev else None) if w is not None]
@@ -156,6 +159,10 @@ class WindowPublisher:
                     status = "RESTATED"
                     reason = (f"late data after close: {old_vals[0]} -> {delivered} delivered"
                               f" (+{len(added)} -{len(removed)})")
+                    if old_vals[1] != avg_h:               # same packages can still change the average
+                        reason += f"; avg_hours {old_vals[1]} -> {avg_h}"
+                    if old_vals[2] != revoked:
+                        reason += f"; revoked {old_vals[2]} -> {revoked}"
                     rep.restated.append((ws, old_vals[0], delivered, added, removed))
             version = 1 if old is None else old[1] + 1
             rows.append((ws, version, status, delivered, avg_h, revoked, values[3], wm,
