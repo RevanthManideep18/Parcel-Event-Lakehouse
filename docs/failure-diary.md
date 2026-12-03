@@ -210,3 +210,8 @@ Real and simulated failures: what happened, why, and what changed.
 - **The robust watermark has a price I didn't expect to be that large.** With honest clocks, `source_median` trailed `max` by about 43 h at the end of the data (hubs go quiet before the last deliveries), leaving half the days provisional. That's why it's opt-in (ADR-022), not the default.
 - **A surviving mutation:** removing the "facts only, no corrections" filter from `fact_sequence` failed no test. In this generator a correction is always stamped later and has no hub, so the filter isn't load-bearing. Kept, with a comment saying so (like M10's `union_by_name`).
 - **I repeated an old mistake and caught it:** a new test named temp files with `id(...)`, the exact pattern from the M10 entry (Python reuses object IDs). Renamed to explicit names before committing.
+
+## 2026-12-02 — After M12: the latency benchmark
+- **The simulated transport delays by event count, not by time.** Its reorder buffer releases a delivery only after up to 20 *later* positions are read. At 400 events/s that's 0.05 s; at 2.8 events/s it's up to 7 s, and "late" holds of 300–1,500 positions last until the run stops (max 37.9 s measured). Measuring latency with chaos on would have reported the simulation. Chaos is off for the benchmark, with one row showing the effect.
+- **My first "designed worst case" left out the commit time**, so every case seemed to beat its own bound. With commit p95 added, the maximum matches within 0.01 s in 4 of 5 cases. The exception is a real but small overhead at very short waits, not yet investigated.
+- **My first snapshots-per-hour figure divided by the drain time too**, so it read 779/h for a 4 s cadence (900/h). It now divides by producing time only.

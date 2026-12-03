@@ -231,4 +231,5 @@ Your override point is the deepest one: **if a decision is not in the log, a rep
   1. **The latency budget has another term:** in watch mode the producer polls the outbox every `poll_interval_s` (0.2 s by default). Worst case ≈ poll interval + max wait + commit time (≤ 0.05 s measured). So 4 s works; 4.5 s would be cutting it close.
   2. **Daily expiry is too slow at this cadence.** Every commit rewrites `metadata.json`, and that file lists every live snapshot. With 21,600 snapshots by the end of the day, each commit writes a bigger file than the last, so commit cost grows during the day. Expire **hourly** too, protecting the projector's position. That also keeps the incremental projector's lineage walk short.
   3. **Compaction is a commit too.** It races with the writer, so either pause ingest during compaction or rely on the catalog's conflict check plus a retry. And the orphan safety margin must be longer than any in-progress commit (hours, not seconds).
+  - *(Measured later with a live producer, `latency_bench`: your settings at 2.8 events/s gave p50 2.40 s, p99 **4.21 s**, max 4.22 s, about 908 snapshots/hour. The 5 s target holds.)*
 

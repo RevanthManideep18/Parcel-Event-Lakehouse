@@ -152,3 +152,6 @@ Grows with every milestone. (M#) = the milestone where the term is introduced.
 - **Time reversal (after M12):** within one package, a later version carries an earlier `event_time`. With honest clocks it can't happen here, so it's a skew signal.
 - **Per-source watermark (after M12):** compute each source's progress separately and combine them (min, or median here), so one fast or broken source can't move event time for everyone.
 - **Source idleness (after M12):** a source that stops sending holds a min- or median-based watermark back. Flink handles it with an idleness timeout; here it showed up as a 43 h lag at the end of the data.
+
+- **Steady state (after M12):** the system's behaviour once start-up effects are over and input arrives at a constant rate. Measured here after a 3 s warm-up.
+- **Percentile from an order statistic (after M12):** sort the measurements and take the value at position q × (n − 1). It's exact for the data you have, unlike a histogram's bucket bound.

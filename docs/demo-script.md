@@ -6,7 +6,7 @@ runs locally, stops by itself, and uses fictional data.
 **Before you start** (on AC power):
 ```bash
 cd "Project 3"
-.venv/bin/pytest                 # 209 passed (about 55 s; includes the crash matrix and fencing tests)
+.venv/bin/pytest                 # 212 passed (about 60 s; includes the crash matrix and fencing tests)
 ```
 
 ## Part 1: the story (6 min) — `python -m parcel_lakehouse.demo --pause`
@@ -38,4 +38,5 @@ Open the README's **Known limitations**. Say: single machine (one consumer per n
 
 - **"Is this exactly-once?"** No. It's at-least-once delivery plus idempotent writes, which is effectively-once *into this table*, for one consumer process, on one machine.
 - **"Why not Kafka?"** The brief rules out always-running services. The comparison doc maps every part to its Kafka equivalent.
+- **"What's the latency?"** Set by configuration: poll interval + flush trigger + about 0.03 s of commit. Measured with a live producer: p99 0.23 s at 50 events/s with a 0.1 s wait, or 4.2 s at 10,000 events/hour with a 4 s wait (`docs/benchmarks.md` §5).
 - **"What breaks first at scale?"** One Iceberg commit per micro-batch: throughput tracks commits, not rows (100 → 2,000 rows per batch is 6.7× faster). Then the evidence lookup, which is a row scan with no index on `batch_id`.

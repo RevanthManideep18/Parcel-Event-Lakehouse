@@ -106,6 +106,7 @@ caffeinate -i -s .venv/bin/python -m parcel_lakehouse.m11_demo   # M11: metrics/
 # a second run with the same consumer name while one is running is refused: ConsumerBusy (fencing, lease.py)
 caffeinate -i -s .venv/bin/python -m parcel_lakehouse.bench   # M12: benchmarks -> data/m12/bench/results.json (~1 min)
 .venv/bin/python -m parcel_lakehouse.clock_skew_demo  # skewed scanner clocks: detection, and a watermark a runaway clock can't move
+caffeinate -i -s .venv/bin/python -m parcel_lakehouse.latency_bench   # live producer + watch mode: exact end-to-end latency (~3 min)
 ```
 
 ## Guarantees and assumptions
